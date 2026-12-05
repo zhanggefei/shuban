@@ -880,6 +880,15 @@ def todo_sync_selftest():
     )
     check("本地没动过时以服务端为准", phone[0]["title"] == "手机改的")
 
+    kept_done = apply_local_delta(
+        [{"todo_id": "fin1", "title": "自检", "status": "proceed", "user_status": "accept"}],
+        [{"todo_id": "fin1", "title": "自检", "status": "proceed", "user_status": "accept"}],
+        [{"todo_id": "fin1", "title": "自检", "status": "finished", "user_status": "finished"}],
+    )
+    check("拉取期间标完成的，服务端这份还是进行中也留着完成",
+          len(kept_done) == 1 and kept_done[0].get("status") == "finished"
+          and kept_done[0].get("user_status") == "finished")
+
     occurrences = []
     sink = {}
     for begin in ("2026-12-01 09:00:00", "2026-12-08 09:00:00", "2026-12-01 09:00:00"):
