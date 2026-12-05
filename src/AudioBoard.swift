@@ -199,6 +199,9 @@ final class AudioBoard: NSObject, ObservableObject, AVAudioPlayerDelegate {
     /// 取消：连文件一起删
     func cancelRecording() { capture.cancel() }
 
+    /// 清掉录音失败提示（「知道了」）
+    func dismissRecNote() { recNote = "" }
+
     /// 外面（录屏 / 关窗）要收走麦克风时的统一入口：**录到的保住**，只停不删。
     /// 录音和「正在播放」不一样 —— 播放中断是少听一段，录音中断是丢现场。
     func yieldRecording(to why: String) {

@@ -184,6 +184,7 @@ struct RecordPanel: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: PZ(10)) {
                 if !rec.granted { permCard }
+                else if rec.needsRelaunch { relaunchCard }
                 if case .done(let r) = rec.phase { resultCard(r) }
                 if case .failed(let msg) = rec.phase { failCard(msg) }
                 if !rec.checkLines.isEmpty { checkCard }
@@ -218,13 +219,34 @@ struct RecordPanel: View {
                 Text(" macOS 的规定：勾上之后必须重启书办才生效。授权一次，以后不用再管。")
                     .font(PF(9.5)).foregroundColor(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
                 Text("在「系统设置 → 隐私与安全性 → 屏幕录制」里勾上「书办」，再点「重启书办」。"
-                     + "列表里没有它就先点「去开启」。勾上了这里会在两秒内自动消失。")
+                     + "列表里没有它就先点「去开启」。勾上之后这里会换成「已勾上 · 重启」提示。")
                     .font(PF(9)).foregroundColor(Theme.inkSoft.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: PZ(6)) {
                     ghostButton("去开启", icon: "arrow.up.forward.square") {
                         rec.openPrivacy("Privacy_ScreenCapture")
                     }
+                    ghostButton("重启书办", icon: "arrow.triangle.2.circlepath") { rec.relaunch() }
+                }
+            }
+        }
+    }
+
+    /// 勾上了、但本进程还没重启：旧的「还差权限」卡会消失，
+    /// 这一条顶上去，把「重启书办」留在屏幕上（否则用户只能干瞪眼）。
+    private var relaunchCard: some View {
+        card(tint: Theme.ok.opacity(0.10), border: Theme.ok.opacity(0.40)) {
+            VStack(alignment: .leading, spacing: PZ(6)) {
+                HStack(spacing: PZ(5)) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(PF(11)).foregroundColor(Theme.ok)
+                    Text("已勾上屏幕录制 · 重启后生效").font(PF(11, .bold)).foregroundColor(Theme.ink)
+                }
+                Text("macOS 规定：勾选要重启应用才真正进采集通道。点下面这颗就行，"
+                     + "重启后会回到录屏窗。")
+                    .font(PF(9.5)).foregroundColor(Theme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: PZ(6)) {
                     ghostButton("重启书办", icon: "arrow.triangle.2.circlepath") { rec.relaunch() }
                 }
             }
@@ -302,7 +324,14 @@ struct RecordPanel: View {
                           rec.audio && !rec.micGranted
                             ? "系统没给麦克风授权 · 这次只录画面"
                             : "解说、会议声音一起录进去") {
-                    RecSwitch(on: rec.audio) { rec.audio = $0 }
+                    HStack(spacing: PZ(5)) {
+                        if rec.audio && !rec.micGranted {
+                            ghostButton("去开启", icon: "lock.open") {
+                                rec.openPrivacy("Privacy_Microphone")
+                            }
+                        }
+                        RecSwitch(on: rec.audio) { rec.audio = $0 }
+                    }
                 }
                 divider
                 optionRow("cursorarrow.click", "点击高亮", "鼠标点哪儿，成片里一圈水波纹") {
@@ -603,7 +632,8 @@ struct RecordPanel: View {
     }
 
     private func failCard(_ msg: String) -> some View {
-        card(tint: Theme.sched.opacity(0.07), border: Theme.sched.opacity(0.30)) {
+        let needsPrivacy = Recorder.failNeedsScreenPrivacy(msg)
+        return card(tint: Theme.sched.opacity(0.07), border: Theme.sched.opacity(0.30)) {
             VStack(alignment: .leading, spacing: PZ(6)) {
                 HStack(spacing: PZ(5)) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -613,10 +643,14 @@ struct RecordPanel: View {
                 Text(msg).font(PF(9.5)).foregroundColor(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: PZ(5)) {
-                    ghostButton("去开启权限", icon: "lock.open") {
-                        rec.openPrivacy("Privacy_ScreenCapture")
+                    // 「先框选 / 没副屏 / 已有会话」跟系统隐私页无关，
+                    // 硬推「去开启权限」只会让人更懵。
+                    if needsPrivacy {
+                        ghostButton("去开启权限", icon: "lock.open") {
+                            rec.openPrivacy("Privacy_ScreenCapture")
+                        }
+                        ghostButton("重启书办", icon: "arrow.triangle.2.circlepath") { rec.relaunch() }
                     }
-                    ghostButton("重启书办", icon: "arrow.triangle.2.circlepath") { rec.relaunch() }
                     ghostButton("知道了", icon: "xmark") { rec.reset() }
                 }
             }
@@ -671,9 +705,17 @@ struct RecordPanel: View {
             }
         default:
             ghostButton(rec.checking ? "检查中…" : "检查设备", icon: "checklist") { rec.selfCheck() }
-                .disabled(rec.checking)
+                .disabled(rec.checking || rec.waitingMic)
             ghostButton("录制文件夹", icon: "folder") { rec.openFolder() }
-            primaryButton("开始录制", icon: "largecircle.fill.circle") { rec.start() }
+            if rec.waitingMic {
+                // 等系统麦克风弹窗：开始键不能再点（start 会直接 return），
+                // 文案说清「在等」—— 否则像死机。
+                primaryButton("等待麦克风…", icon: "mic.fill") { }
+                    .disabled(true)
+                    .opacity(0.72)
+            } else {
+                primaryButton("开始录制", icon: "largecircle.fill.circle") { rec.start() }
+            }
         }
     }
 
