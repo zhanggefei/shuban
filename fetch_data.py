@@ -7,9 +7,11 @@
 1. 单个模块拉取失败（如机器人权限过期 errcode 850003）时，只记录错误并沿用
    上一次 data.json 里该模块的旧数据，绝不用空数组覆盖，避免小组件"变空"。
 2. 输出文件先写 .tmp 再原子替换，防止小组件读到写了一半的 JSON。
-3. 输出中不包含任何企微内部 ID（schedule_id / todo_id / userid），只保留展示字段。
+3. 日程不落 schedule_id（重复日程靠「id + 开始时间」在拉取阶段去重）。
+   待办必须留下 todo_id，否则小组件无法回写完成 / 改期 / 删除。
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -51,6 +53,15 @@ REPEAT_MAP = {
     "yearly_on_the_nth_day": "每年",
     "work_day": "工作日",
 }
+
+# 小组件自己建的待办。企微对接口创建的条目不回 source，刷新一次就会把
+# 本地写的「桌面小组件」冲掉；只靠创建者名字以「机器人」结尾也不稳。
+# 所以把这些 todo_id 记在 data.json 里，刷新后仍标回这个来源，界面才改得动。
+WIDGET_SOURCE = "桌面小组件"
+
+
+class SnapshotError(Exception):
+    """data.json 在，但读不出来。此时绝不能用一份新内容把它换掉。"""
 
 
 def extract_auth_url(help_message):
@@ -249,12 +260,14 @@ def _fetch_span(begin_dt, end_dt, sink, budget):
     span = (end_dt - begin_dt).total_seconds()
     # 服务端单次最多返回 100 条，满额且跨度够大就继续二分
     if len(lst) >= 100 and span > 86400 and budget[0] > 1:
+        # 边界重叠 1 秒以内，靠 schedule_key 去重。
+        # 以前从 mid+1s 接着拉，秒级日程会正好落在缝里被丢掉。
         mid = begin_dt + (end_dt - begin_dt) / 2
         _fetch_span(begin_dt, mid, sink, budget)
-        _fetch_span(mid + timedelta(seconds=1), end_dt, sink, budget)
+        _fetch_span(mid, end_dt, sink, budget)
         return
     for x in lst:
-        key = x.get("schedule_id") or (str(x.get("subject")) + "|" + str(x.get("begin_time")))
+        key = schedule_key(x)
         sink[key] = x
 
 
@@ -362,114 +375,94 @@ def fetch_todos():
     done.sort(key=lambda x: x["update_time"], reverse=True)
     done = done[:DONE_KEEP]
 
-    # 有截止时间的在前、按截止升序；无截止的按更新时间倒序排在后面
-    proceed.sort(key=lambda x: (x["deadline"] == "", x["deadline"] or "", -(len(x["update_time"]))))
-    # 进行中整体在前，已完成沉底（界面另有筛选，这里只是兜底顺序）
-    return proceed + done
+    # 有截止时间的在前：带时刻的按时间升序，只标日期的排在同一天的时刻之后。
+    # 无截止的按更新时间倒序垫底。
+    # （旧排序的第三键是 update_time 的字符长度，时间戳等长，等于没排。）
+    return sort_open_todos(proceed) + done
+
+
+def schedule_key(item):
+    """同一次拉取里给日程去重。
+
+    重复日程的每一场经常共用一个 schedule_id、开始时间不同。只按 schedule_id
+    去重会把整串重复日程收成最后一场。id 和开始时间一起当键，重叠窗口里的
+    同一场仍然并成一条。
+    """
+    sid = str((item or {}).get("schedule_id") or "")
+    begin = str((item or {}).get("begin_time") or "")
+    if sid and begin:
+        return sid + "|" + begin
+    if sid:
+        return sid
+    return str((item or {}).get("subject") or "") + "|" + begin
+
+
+def sort_open_todos(items):
+    """进行中待办：有截止的在前，同一天里「只标日期」排在具体时刻之后；无截止的按更新时间倒序。"""
+    with_dl = [x for x in items if (x.get("deadline") or "")]
+    no_dl = [x for x in items if not (x.get("deadline") or "")]
+
+    def dl_key(x):
+        dl = x.get("deadline") or ""
+        if x.get("deadline_type") == "datetime" or len(dl) > 10:
+            return dl
+        return dl[:10] + " 99:99:99"
+
+    with_dl.sort(key=dl_key)
+    no_dl.sort(key=lambda x: x.get("update_time") or "", reverse=True)
+    return with_dl + no_dl
+
+
+def read_snapshot():
+    """读 data.json。返回 (payload, existed, ok)。
+
+    ok=False 表示文件在但解析不了 —— 调用方必须停止覆盖。
+    """
+    if not os.path.exists(OUT_PATH):
+        return {}, False, True
+    try:
+        with open(OUT_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None, True, False
+    if not isinstance(data, dict):
+        return None, True, False
+    return data, True, True
 
 
 def load_previous():
-    if not os.path.exists(OUT_PATH):
+    payload, _existed, ok = read_snapshot()
+    if not ok or not payload:
         return {}
-    try:
-        with open(OUT_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    return payload
 
 
-def guard_empty(fetch_fn, prev_items, prev_is_demo, module):
-    """空结果保护：接口偶发会「成功返回 0 条」（实测一次刷新把 221 条日程刷成 0 条，
-    小组件当场被清空）。上次有数据而这次为空时重试一次，仍为空则沿用旧数据。
+class DataLock(object):
+    """data.json 的读写锁。刷新、新建、改待办会同时写这一份文件。"""
 
-    返回 (items, used_prev)；used_prev=True 表示本次未取到数据、用的是上次的。
-    """
-    items = fetch_fn()
-    if items or prev_is_demo or not prev_items:
-        return items, False
-    time.sleep(1.5)
-    items = fetch_fn()
-    if items:
-        return items, False
-    return list(prev_items), True
+    def __enter__(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.fd = os.open(OUT_PATH + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
 
 
-def main():
-    now = datetime.now()
-    # 服务端限定「前后 30 天」，贴边（含时分秒越界）会静默返回空列表，故收紧到 29 天
-    begin_dt = (now - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0)
-    end_dt = (now + timedelta(days=29)).replace(hour=23, minute=59, second=59, microsecond=0)
-
-    prev = load_previous()
-    prev_is_demo = bool(prev.get("demo"))
-    errors = []
-
-    # 日程
-    try:
-        schedules, sched_stale = guard_empty(
-            lambda: fetch_schedules(begin_dt, end_dt),
-            prev.get("schedules") or [], prev_is_demo, "日程")
-        sched_ok = not sched_stale
-        if sched_stale:
-            errors.append({"module": "日程", "code": "EMPTY_RESULT",
-                           "message": "日程接口返回空列表，已沿用上次数据",
-                           "help": "", "url": "", "stale": True})
-    except WecomError as e:
-        # 上次是示例数据时一律不沿用，避免假数据冒充真实日程
-        schedules = [] if prev_is_demo else (prev.get("schedules") or [])
-        sched_ok = False
-        errors.append({"module": "日程", "code": str(e.errcode), "message": str(e),
-                       "help": e.help_message, "url": e.auth_url, "stale": bool(schedules)})
-
-    # 待办
-    try:
-        todos, todo_stale = guard_empty(
-            fetch_todos, prev.get("todos") or [], prev_is_demo, "待办")
-        todo_ok = not todo_stale
-        if todo_stale:
-            errors.append({"module": "待办", "code": "EMPTY_RESULT",
-                           "message": "待办接口返回空列表，已沿用上次数据",
-                           "help": "", "url": "", "stale": True})
-    except WecomError as e:
-        todos = [] if prev_is_demo else (prev.get("todos") or [])
-        todo_ok = False
-        errors.append({"module": "待办", "code": str(e.errcode), "message": str(e),
-                       "help": e.help_message, "url": e.auth_url, "stale": bool(todos)})
-
-    # 最后一道闸：一条都没取到、而且确实是出了错（不是用户真的清空了），
-    # 就绝不覆盖旧文件。否则会「刷一次空 → 下次沿用空 → 永远空」雪崩，
-    # 这里遇到的就是这个：点一次刷新，界面全空且再也回不来。
-    if not schedules and not todos and errors:
-        print()
-        print("!! 本次一条数据都没取到，已保留上次的数据文件不覆盖")
-        for e in errors:
-            print("   %s: %s" % (e["module"], e["message"]))
-            if e.get("url"):
-                print("   授权地址: %s" % e["url"])
-        return 2
-
-    payload = {
-        "generated_at": now.strftime(TIME_FMT),
-        "range_begin": begin_dt.strftime("%Y-%m-%d"),
-        "range_end": end_dt.strftime("%Y-%m-%d"),
-        "demo": False,
-        "schedules_ok": sched_ok,
-        "todos_ok": todo_ok,
-        "schedules": schedules,
-        "todos": todos,
-        "errors": errors,
-        # 沿用上次刷新成功的模块时间戳，便于界面提示"数据可能已过期"
-        "prev_generated_at": prev.get("generated_at", ""),
-    }
-
+def atomic_write(payload):
+    """先写独立临时文件再替换。临时名带 pid 和时间，避免两个写入共用一个 .tmp。"""
     os.makedirs(DATA_DIR, exist_ok=True)
-    # 临时文件名必须带 pid：两个刷新撞在一起时（手动点 + 自动刷新）共用一个 .tmp，
-    # 先跑完的那个 replace 成功后，后跑的 replace 直接 FileNotFoundError 崩掉。
-    # 数据本身不会坏，但第二个进程会白跑一趟并报错。
-    tmp = "%s.tmp.%d" % (OUT_PATH, os.getpid())
+    uniq = time.time_ns() if hasattr(time, "time_ns") else int(time.time() * 1000000)
+    tmp = "%s.tmp.%d.%d" % (OUT_PATH, os.getpid(), uniq)
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, OUT_PATH)
     except Exception:
         try:
@@ -478,6 +471,294 @@ def main():
             pass
         raise
 
+
+def locked_update(mutator):
+    """在独占锁里读-改-写。mutator(payload) 返回新字典；返回 None 表示不写。
+
+    文件损坏时抛 SnapshotError，不覆盖。
+    """
+    with DataLock():
+        payload, existed, ok = read_snapshot()
+        if existed and not ok:
+            raise SnapshotError("本地 data.json 无法读取，已停止写入以免把日程和待办覆盖掉")
+        base = payload if isinstance(payload, dict) else {}
+        updated = mutator(base)
+        if updated is None:
+            return None
+        atomic_write(updated)
+        return updated
+
+
+def _dicts(items):
+    return [t for t in (items or []) if isinstance(t, dict)]
+
+
+def widget_id_set(payload):
+    """小组件创建过的 todo_id：显式名单 + 来源标记 + 创建者以「机器人」结尾。"""
+    ids = set()
+    if isinstance(payload, dict):
+        raw = payload.get("widget_todo_ids") or []
+        if isinstance(raw, list):
+            ids.update(str(x) for x in raw if x)
+        todos = payload.get("todos") or []
+    else:
+        todos = payload or []
+    for t in _dicts(todos):
+        tid = t.get("todo_id") or ""
+        if not tid:
+            continue
+        if (t.get("source") or "") == WIDGET_SOURCE or str(t.get("creator") or "").endswith("机器人"):
+            ids.add(tid)
+    return ids
+
+
+def stamp_widget_source(todos, ids):
+    """接口没给 source 时，把小组件自己建的标回来，刷新后才改得动。"""
+    for t in todos:
+        tid = t.get("todo_id") or ""
+        if tid and tid in ids and not (t.get("source") or "").strip():
+            t["source"] = WIDGET_SOURCE
+    return todos
+
+
+def prune_widget_ids(ids, todos):
+    live = {t.get("todo_id") for t in todos if t.get("todo_id")}
+    return sorted(i for i in ids if i in live)
+
+
+def remember_widget_id(payload, todo_id):
+    todos = _dicts(payload.get("todos"))
+    ids = widget_id_set(payload)
+    if todo_id:
+        ids.add(todo_id)
+    payload["widget_todo_ids"] = prune_widget_ids(ids, todos)
+    stamp_widget_source(todos, ids)
+    payload["todos"] = todos
+    return payload
+
+
+def empty_decision(items, prev_items, prev_is_demo, streak):
+    """空列表要不要信。
+
+    返回 (items_out, used_prev, new_streak)。
+    一次刷新里的那次重试由调用方做完，这里只看「这一轮的最终结果」。
+
+    第一次「有数据变成没数据」仍沿用旧数据（接口偶发空列表，实测过一次把 221 条刷没）。
+    下一次刷新还是空，才接受为空 —— 否则日程滚出窗口、或在企微里删光待办之后，
+    旧数据会永远留在界面上。
+    """
+    items = list(items or [])
+    prev_items = list(prev_items or [])
+    try:
+        streak = int(streak or 0)
+    except (TypeError, ValueError):
+        streak = 0
+    if items or prev_is_demo or not prev_items:
+        return items, False, 0
+    if streak >= 1:
+        return [], False, 0
+    return list(prev_items), True, streak + 1
+
+
+def apply_local_delta(server_items, start_items, current_items, id_key="todo_id"):
+    """服务端列表为准，但保留「这次拉取期间」本地刚做的增 / 删 / 改。
+
+    不保留的话，进行中的全量刷新会用拉取开始时的旧列表把刚勾完的待办盖回去。
+    """
+    def ident(t):
+        return str(t.get(id_key) or "")
+
+    start_by = {ident(t): t for t in _dicts(start_items) if ident(t)}
+    cur_by = {ident(t): t for t in _dicts(current_items) if ident(t)}
+    deleted = set(start_by) - set(cur_by)
+    edited = {}
+    for i, t in cur_by.items():
+        old = start_by.get(i)
+        if old is not None and t != old:
+            edited[i] = t
+    added = [t for i, t in cur_by.items() if i not in start_by]
+
+    out = []
+    seen = set()
+    for t in _dicts(server_items):
+        i = ident(t)
+        if i and (i in deleted or i in seen):
+            continue
+        if i and i in edited:
+            out.append(edited[i])
+        else:
+            out.append(t)
+        if i:
+            seen.add(i)
+    for i, t in edited.items():
+        if i not in seen:
+            out.insert(0, t)
+            seen.add(i)
+    for t in added:
+        i = ident(t)
+        if i and i not in seen:
+            out.insert(0, t)
+            seen.add(i)
+    return out
+
+
+def choose_untrusted(decided, current, prev_is_demo, prev_existed):
+    """接口没给出可信结果时，用磁盘上现在的内容（含拉取期间的本地修改）。
+
+    示例数据不能留：失败时按原口径换成空，避免假日程冒充。
+    """
+    if prev_is_demo or not prev_existed:
+        return list(decided or [])
+    return _dicts(current)
+
+
+def insert_created_todo(payload, new_todo):
+    """把刚建成功的待办合并进快照。文件不存在才新建；绝不把坏文件换成空日程。"""
+    if not payload:
+        now = new_todo.get("update_time") or ""
+        payload = {
+            "schedules": [], "todos": [], "errors": [], "demo": False,
+            "schedules_ok": False, "todos_ok": True, "generated_at": now,
+            "widget_todo_ids": [], "empty_streak": {},
+        }
+    todos = _dicts(payload.get("todos"))
+    tid = new_todo.get("todo_id") or ""
+    todos = [t for t in todos if (t.get("todo_id") or "") != tid]
+    todos.insert(0, new_todo)
+    payload["todos"] = todos
+    payload["generated_at"] = new_todo.get("update_time") or payload.get("generated_at") or ""
+    streak = payload.get("empty_streak")
+    if not isinstance(streak, dict):
+        streak = {}
+    streak["待办"] = 0
+    payload["empty_streak"] = streak
+    return remember_widget_id(payload, tid)
+
+
+def guard_empty(fetch_fn, prev_items, prev_is_demo, module, streak=0):
+    """空结果保护。见 empty_decision。module 只用于调用处记日志，判定不看它。"""
+    items = fetch_fn()
+    if not items and prev_items and not prev_is_demo:
+        time.sleep(1.5)
+        items = fetch_fn()
+    return empty_decision(items, prev_items, prev_is_demo, streak)
+
+
+def _streak_of(payload, module):
+    raw = payload.get("empty_streak") if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        return 0
+    try:
+        return int(raw.get(module) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def main():
+    now = datetime.now()
+    # 服务端限定「前后 30 天」，贴边（含时分秒越界）会静默返回空列表，故收紧到 29 天
+    begin_dt = (now - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt = (now + timedelta(days=29)).replace(hour=23, minute=59, second=59, microsecond=0)
+
+    prev, prev_existed, prev_ok = read_snapshot()
+    if prev_existed and not prev_ok:
+        print()
+        print("!! 本地 data.json 无法读取，已停止刷新以免覆盖坏文件")
+        return 2
+    prev = prev or {}
+    prev_is_demo = bool(prev.get("demo"))
+    start_schedules = _dicts(prev.get("schedules"))
+    start_todos = _dicts(prev.get("todos"))
+    sched_streak = _streak_of(prev, "日程")
+    todo_streak = _streak_of(prev, "待办")
+    errors = []
+
+    # 日程
+    try:
+        schedules, sched_stale, sched_streak = guard_empty(
+            lambda: fetch_schedules(begin_dt, end_dt),
+            start_schedules, prev_is_demo, "日程", sched_streak)
+        sched_ok = not sched_stale
+        if sched_stale:
+            errors.append({"module": "日程", "code": "EMPTY_RESULT",
+                           "message": "日程接口返回空列表，已沿用上次数据（再空一次才会清掉）",
+                           "help": "", "url": "", "stale": True})
+        elif not schedules and start_schedules and not prev_is_demo:
+            print("日程连续两次为空，已确认并更新")
+    except WecomError as e:
+        # 上次是示例数据时一律不沿用，避免假数据冒充真实日程
+        schedules = [] if prev_is_demo else list(start_schedules)
+        sched_ok = False
+        errors.append({"module": "日程", "code": str(e.errcode), "message": str(e),
+                       "help": e.help_message, "url": e.auth_url, "stale": bool(schedules)})
+
+    # 待办
+    try:
+        todos, todo_stale, todo_streak = guard_empty(
+            fetch_todos, start_todos, prev_is_demo, "待办", todo_streak)
+        todo_ok = not todo_stale
+        if todo_stale:
+            errors.append({"module": "待办", "code": "EMPTY_RESULT",
+                           "message": "待办接口返回空列表，已沿用上次数据（再空一次才会清掉）",
+                           "help": "", "url": "", "stale": True})
+        elif not todos and start_todos and not prev_is_demo:
+            print("待办连续两次为空，已确认并更新")
+    except WecomError as e:
+        todos = [] if prev_is_demo else list(start_todos)
+        todo_ok = False
+        errors.append({"module": "待办", "code": str(e.errcode), "message": str(e),
+                       "help": e.help_message, "url": e.auth_url, "stale": bool(todos)})
+
+    # 最后一道闸：一条都没取到、而且确实是出了错（不是连续两次确认的空），
+    # 就绝不覆盖旧文件。否则会「刷一次空 → 下次沿用空 → 永远空」雪崩。
+    trusted_empty = (sched_ok and not schedules) or (todo_ok and not todos)
+    if not schedules and not todos and errors and not trusted_empty:
+        print()
+        print("!! 本次一条数据都没取到，已保留上次的数据文件不覆盖")
+        for e in errors:
+            print("   %s: %s" % (e["module"], e["message"]))
+            if e.get("url"):
+                print("   授权地址: %s" % e["url"])
+        return 2
+
+    def build(current):
+        # 提交时再读一遍磁盘：拉取往往要几十秒，期间新建 / 改期 / 删除不能被旧列表盖掉。
+        cur_sched = _dicts(current.get("schedules"))
+        cur_todos = _dicts(current.get("todos"))
+        if sched_ok:
+            final_sched = list(schedules)
+        else:
+            final_sched = choose_untrusted(schedules, cur_sched, prev_is_demo, prev_existed)
+        if todo_ok:
+            final_todos = apply_local_delta(todos, start_todos, cur_todos)
+        else:
+            final_todos = choose_untrusted(todos, cur_todos, prev_is_demo, prev_existed)
+        ids = widget_id_set(prev) | widget_id_set(current) | widget_id_set({"todos": final_todos})
+        stamp_widget_source(final_todos, ids)
+        return {
+            "generated_at": now.strftime(TIME_FMT),
+            "range_begin": begin_dt.strftime("%Y-%m-%d"),
+            "range_end": end_dt.strftime("%Y-%m-%d"),
+            "demo": False,
+            "schedules_ok": sched_ok,
+            "todos_ok": todo_ok,
+            "schedules": final_sched,
+            "todos": final_todos,
+            "errors": errors,
+            "prev_generated_at": prev.get("generated_at", ""),
+            "widget_todo_ids": prune_widget_ids(ids, final_todos),
+            "empty_streak": {"日程": sched_streak, "待办": todo_streak},
+        }
+
+    try:
+        written = locked_update(build)
+    except SnapshotError as e:
+        print()
+        print("!! %s" % e)
+        return 2
+
+    schedules = (written or {}).get("schedules") or []
+    todos = (written or {}).get("todos") or []
     print("写入 %s" % OUT_PATH)
     print("日程 %d 条 (%s) | 待办 %d 条 (%s)" % (
         len(schedules), "成功" if sched_ok else "失败-沿用旧数据",
@@ -546,7 +827,142 @@ def net_env_selftest():
     return 0 if fail == 0 else 1
 
 
+def todo_sync_selftest():
+    """WECAL_TODO_SYNC_TEST=1：不联网。验空列表确认、拉取期间的本地改动、排序、重复日程去重、坏文件不覆盖。"""
+    import tempfile
+    global OUT_PATH, DATA_DIR
+    ok = fail = 0
+
+    def check(name, cond):
+        nonlocal ok, fail
+        if cond:
+            ok += 1
+            print("  ✓ %s" % name)
+        else:
+            fail += 1
+            print("  ✗ %s" % name)
+
+    kept, stale, streak = empty_decision([], [{"todo_id": "a"}], False, 0)
+    check("第一次空列表沿用旧数据并记一笔", stale and streak == 1 and len(kept) == 1)
+    cleared, stale2, streak2 = empty_decision([], [{"todo_id": "a"}], False, 1)
+    check("连续第二次空列表才接受为空", (not stale2) and streak2 == 0 and cleared == [])
+    back, stale3, streak3 = empty_decision([{"todo_id": "b"}], [{"todo_id": "a"}], False, 1)
+    check("一旦取到数据就把空列表计数清掉", (not stale3) and streak3 == 0 and back[0]["todo_id"] == "b")
+    demo_items, demo_stale, _ = empty_decision([], [{"title": "假"}], True, 0)
+    check("示例数据不会因为空列表被留住", demo_items == [] and not demo_stale)
+
+    start = [
+        {"todo_id": "a", "title": "旧", "update_time": "t0"},
+        {"todo_id": "b", "title": "留", "update_time": "t0"},
+    ]
+    current = [
+        {"todo_id": "b", "title": "改过", "update_time": "t1"},
+        {"todo_id": "c", "title": "新建", "update_time": "t1"},
+    ]
+    server = [
+        {"todo_id": "a", "title": "旧", "update_time": "t0"},
+        {"todo_id": "b", "title": "旧", "update_time": "t0"},
+        {"todo_id": "d", "title": "手机上加的", "update_time": "t2"},
+    ]
+    merged = apply_local_delta(server, start, current)
+    ids = [t["todo_id"] for t in merged]
+    by = {t["todo_id"]: t["title"] for t in merged}
+    check("拉取期间删掉的不会被刷新复活", "a" not in ids)
+    check("拉取期间改过的标题留下来", by.get("b") == "改过")
+    check("拉取期间新建的还在", by.get("c") == "新建")
+    check("服务端新出现的也在", by.get("d") == "手机上加的")
+    check("合并后没有重复 id", len(ids) == len(set(ids)))
+
+    phone = apply_local_delta(
+        [{"todo_id": "a", "title": "手机改的"}],
+        [{"todo_id": "a", "title": "旧"}],
+        [{"todo_id": "a", "title": "旧"}],
+    )
+    check("本地没动过时以服务端为准", phone[0]["title"] == "手机改的")
+
+    occurrences = []
+    sink = {}
+    for begin in ("2026-12-01 09:00:00", "2026-12-08 09:00:00", "2026-12-01 09:00:00"):
+        item = {"schedule_id": "same", "begin_time": begin, "subject": "周会"}
+        sink[schedule_key(item)] = item
+    occurrences = list(sink)
+    check("重复日程按「id + 开始时间」留住每一场", len(occurrences) == 2)
+
+    ordered = sort_open_todos([
+        {"title": "无", "deadline": "", "deadline_type": "", "update_time": "2026-12-01 00:00:00"},
+        {"title": "无新", "deadline": "", "deadline_type": "", "update_time": "2026-12-03 00:00:00"},
+        {"title": "只标日期", "deadline": "2026-12-05", "deadline_type": "date", "update_time": ""},
+        {"title": "下午", "deadline": "2026-12-05 15:00:00", "deadline_type": "datetime", "update_time": ""},
+        {"title": "上午", "deadline": "2026-12-05 09:00:00", "deadline_type": "datetime", "update_time": ""},
+        {"title": "更早一天", "deadline": "2026-12-04 18:00:00", "deadline_type": "datetime", "update_time": ""},
+    ])
+    check("进行中按截止时刻排，只标日期排在当天时刻后面，无截止垫底且新的在前",
+          [t["title"] for t in ordered] == ["更早一天", "上午", "下午", "只标日期", "无新", "无"])
+
+    stamped = {"todos": [{"todo_id": "w1", "title": "x", "source": "", "creator": "张三的机器人"}],
+               "widget_todo_ids": ["w2"]}
+    ids = widget_id_set(stamped)
+    todos = [
+        {"todo_id": "w1", "title": "x", "source": "", "creator": "张三的机器人"},
+        {"todo_id": "w2", "title": "y", "source": "", "creator": ""},
+        {"todo_id": "w3", "title": "z", "source": "", "creator": "李四"},
+    ]
+    stamp_widget_source(todos, ids)
+    check("机器人创建或已记下的 id 刷新后仍标成桌面小组件",
+          todos[0]["source"] == WIDGET_SOURCE and todos[1]["source"] == WIDGET_SOURCE
+          and todos[2]["source"] == "")
+    check("已经不在列表里的 id 不再记住", prune_widget_ids(ids, todos) == ["w1", "w2"])
+
+    disk = choose_untrusted(
+        [{"todo_id": "a", "title": "拉取开始时"}],
+        [{"todo_id": "b", "title": "期间改过"}],
+        False, True)
+    check("接口不可信时用磁盘上的新内容，不退回拉取开始时的快照",
+          len(disk) == 1 and disk[0]["todo_id"] == "b")
+    demo_disk = choose_untrusted([], [{"title": "示例"}], True, True)
+    check("示例数据在失败时不沿用", demo_disk == [])
+
+    tmp = tempfile.mkdtemp(prefix="shuban-sync-")
+    old_out, old_dir = OUT_PATH, DATA_DIR
+    try:
+        DATA_DIR = tmp
+        OUT_PATH = os.path.join(tmp, "data.json")
+        with open(OUT_PATH, "w", encoding="utf-8") as f:
+            f.write("{这不是 json")
+        before = open(OUT_PATH, "r", encoding="utf-8").read()
+        raised = False
+        try:
+            locked_update(lambda p: insert_created_todo(p, {
+                "todo_id": "n1", "title": "不该写进去", "update_time": "2026-12-05 00:00:00"}))
+        except SnapshotError:
+            raised = True
+        after = open(OUT_PATH, "r", encoding="utf-8").read()
+        check("快照损坏时拒绝覆盖（日程不会被空文件换掉）", raised and after == before)
+
+        os.unlink(OUT_PATH)
+        locked_update(lambda p: insert_created_todo(p, {
+            "todo_id": "n1", "title": "第一条", "source": WIDGET_SOURCE,
+            "deadline": "", "update_time": "2026-12-05 10:00:00"}))
+        locked_update(lambda p: insert_created_todo(p, {
+            "todo_id": "n2", "title": "第二条", "source": WIDGET_SOURCE,
+            "deadline": "2026-12-06 09:00:00", "update_time": "2026-12-05 11:00:00"}))
+        saved = load_previous()
+        saved_ids = [t.get("todo_id") for t in saved.get("todos") or []]
+        check("连续两次写入都在，不会互相盖掉", saved_ids[:2] == ["n2", "n1"])
+        check("新建的 id 被记住，刷新后仍算小组件创建",
+              "n1" in (saved.get("widget_todo_ids") or []) and "n2" in (saved.get("widget_todo_ids") or []))
+        check("新建不会把不存在的日程编成一份空成功", saved.get("schedules_ok") is False)
+    finally:
+        OUT_PATH, DATA_DIR = old_out, old_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("待办同步自检 %d 通过 / %d 失败" % (ok, fail))
+    return 0 if fail == 0 else 1
+
+
 if __name__ == "__main__":
     if os.environ.get("WECAL_NET_ENV_TEST") == "1":
         sys.exit(net_env_selftest())
+    if os.environ.get("WECAL_TODO_SYNC_TEST") == "1":
+        sys.exit(todo_sync_selftest())
     sys.exit(main())
