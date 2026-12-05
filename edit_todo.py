@@ -20,6 +20,10 @@
 成功后乐观合并进 data.json，小组件 3 秒内自动刷新显示，不必等全量刷新。
 失败时把企业微信的原始原因打出来（例如 860024 仅待办创建者可更新），
 供小组件在底部状态栏直接展示，不做任何粉饰。
+
+例外：finish 回来的原因里若是「待办已被完成过」，表示服务器上已经是完成态
+（本地列表可能还停在授权过期之前）。这不是失败，本地快照照样标完成，
+否则界面会先乐观勾上、再被回滚，这条又出现在进行中。
 """
 
 import json
@@ -41,6 +45,10 @@ from fetch_data import (  # noqa: E402
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$")
+
+# 企微 finish 在「这条已经完成」时的原话。可能在条目 errmsg、嵌套 error.message，
+# 或顶层 errmsg 里，有时前面还带错误码。只认这一句，避免把「完成失败」之类误当成已完成。
+ALREADY_FINISHED_MSG = "待办已被完成过"
 
 
 def api_error(res):
@@ -90,32 +98,53 @@ def patch_local(todo_id, changes):
     return _write_local(mutator)
 
 
+def says_already_finished(text):
+    """这句话表示服务器上已经是完成态，不是「这次没勾上」。"""
+    return ALREADY_FINISHED_MSG in (text or "")
+
+
+def _store_finished(todo_id, already=False):
+    """把本地这条标成已完成。快照写不上时说清楚，别假装界面已经对齐。"""
+    err = patch_local(todo_id, {"status": "finished", "user_status": "finished"})
+    if not err:
+        return 0
+    if already:
+        print("企业微信里这条已经完成，但本地快照没写上：%s。点 ↻ 刷新即可对齐" % err)
+    else:
+        print("企业微信已标完成，但本地快照没写上：%s。点 ↻ 刷新即可对齐" % err)
+    return 1
+
+
 def do_finish(todo_id, finished_all):
     body = {"items": [{"todo_id": todo_id, "finished_all": bool(finished_all)}]}
     try:
         res = run_cli(["todo", "finish", "--json", json.dumps(body, ensure_ascii=False)])
     except WecomError as e:
+        # errmsg 本身，或带上错误码之后的整句，都认。help_message 不参与，免得说明文字误伤。
+        if says_already_finished(getattr(e, "errmsg", "") or "") or says_already_finished(str(e)):
+            return _store_finished(todo_id, already=True)
         print("企业微信未接受：%s" % e)
         return 1
 
-    e = api_error(res)
-    if e:
-        print("企业微信未接受：%s" % e)
+    reason = api_error(res)
+    if reason:
+        if says_already_finished(reason):
+            return _store_finished(todo_id, already=True)
+        print("企业微信未接受：%s" % reason)
         return 1
 
     items = res.get("items") or []
     r = items[0] if items else {}
     if not r.get("success"):
-        print("企业微信未接受：%s" % (r.get("errmsg") or "未知错误"))
+        msg = r.get("errmsg") or "未知错误"
+        if says_already_finished(msg):
+            return _store_finished(todo_id, already=True)
+        print("企业微信未接受：%s" % msg)
         return 1
 
     # finished_all=True 表示整体完成；否则只完成自己那份，
     # 但对他本人的待办而言效果一样：这条待办在他列表里就是做完了
-    err = patch_local(todo_id, {"status": "finished", "user_status": "finished"})
-    if err:
-        print("企业微信已标完成，但本地快照没写上：%s。点 ↻ 刷新即可对齐" % err)
-        return 1
-    return 0
+    return _store_finished(todo_id, already=False)
 
 
 def do_deadline(todo_id, value):
@@ -420,5 +449,198 @@ def main():
     return 2
 
 
+def finish_already_selftest():
+    """WECAL_TODO_FINISH_TEST=1：不联网。企微说「待办已被完成过」时本地要标完成，别的失败仍回滚。"""
+    import io
+    import shutil
+    import tempfile
+    from contextlib import redirect_stdout
+
+    import fetch_data
+
+    global run_cli
+    ok = fail = 0
+
+    def check(name, cond):
+        nonlocal ok, fail
+        if cond:
+            ok += 1
+            print("  ✓ %s" % name)
+        else:
+            fail += 1
+            print("  ✗ %s" % name)
+
+    def sample(tid):
+        return {
+            "todo_id": tid,
+            "title": "自检待办",
+            "status": "proceed",
+            "user_status": "accept",
+            "deadline": "2026-12-06",
+            "deadline_type": "date",
+            "date": "2026-12-06",
+            "creator": "自检机器人",
+            "source": "桌面小组件",
+            "description": "",
+        }
+
+    def write_open(todo):
+        os.makedirs(fetch_data.DATA_DIR, exist_ok=True)
+        payload = {
+            "generated_at": "2026-12-05 10:00:00",
+            "demo": False,
+            "schedules": [{"subject": "自检日程"}],
+            "todos": [todo],
+            "schedules_ok": True,
+            "todos_ok": True,
+            "errors": [],
+        }
+        with open(fetch_data.OUT_PATH, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+
+    def use_cli(fn):
+        global run_cli
+
+        def wrapped(args, timeout=90):
+            return fn(args)
+
+        run_cli = wrapped
+
+    def run_case(todo, responder, finished_all=True):
+        write_open(todo)
+        use_cli(responder)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = do_finish(todo["todo_id"], finished_all)
+        payload, _existed, good = read_snapshot()
+        return rc, buf.getvalue(), payload if good else None
+
+    def quiet_success(rc, text):
+        text = (text or "").strip()
+        # 和界面同一条口径：退出码 0，且没有一句不以「已」开头的输出，才不算失败。
+        return rc == 0 and (text == "" or text.startswith("已")) and "企业微信未接受" not in text
+
+    def aligned(payload, tid):
+        if not payload:
+            return False
+        todos = payload.get("todos") or []
+        if len(todos) != 1 or todos[0].get("todo_id") != tid:
+            return False
+        t = todos[0]
+        return (t.get("status") == "finished" and t.get("user_status") == "finished"
+                and t.get("title") == "自检待办" and t.get("deadline") == "2026-12-06"
+                and payload.get("schedules") == [{"subject": "自检日程"}])
+
+    def still_open(payload, tid):
+        if not payload:
+            return False
+        todos = payload.get("todos") or []
+        if len(todos) != 1:
+            return False
+        t = todos[0]
+        return (t.get("todo_id") == tid and t.get("status") == "proceed"
+                and t.get("user_status") == "accept" and t.get("title") == "自检待办")
+
+    saved_cli = run_cli
+    old_out, old_dir = fetch_data.OUT_PATH, fetch_data.DATA_DIR
+    tmp = tempfile.mkdtemp(prefix="shuban-finish-")
+    try:
+        fetch_data.DATA_DIR = tmp
+        fetch_data.OUT_PATH = os.path.join(tmp, "data.json")
+
+        tid = "td_fake_done_1"
+        seen = []
+
+        def item_done(args):
+            seen.append(args)
+            return {"items": [{"success": False, "todo_id": tid, "errmsg": ALREADY_FINISHED_MSG}]}
+
+        rc, text, payload = run_case(sample(tid), item_done)
+        argv = seen[0] if seen else []
+        body = argv[3] if len(argv) > 3 else ""
+        check("条目说已经完成过：本地标完成，不报未接受，并且真的去调了完成",
+              quiet_success(rc, text) and aligned(payload, tid)
+              and argv[:3] == ["todo", "finish", "--json"]
+              and tid in body and '"finished_all": true' in body)
+
+        tid = "td_fake_done_2"
+        rc, text, payload = run_case(sample(tid), lambda args: {
+            "error": {"message": ALREADY_FINISHED_MSG},
+        })
+        check("嵌套 error 说已经完成过：同样标完成",
+              quiet_success(rc, text) and aligned(payload, tid))
+
+        tid = "td_fake_done_3"
+        rc, text, payload = run_case(sample(tid), lambda args: {
+            "error": {"code": "E_DONE", "message": ALREADY_FINISHED_MSG + " (callid=fake)"},
+        })
+        check("带错误码的同一句原话也标完成",
+              quiet_success(rc, text) and aligned(payload, tid))
+
+        tid = "td_fake_done_4"
+
+        def raise_done(_args):
+            raise WecomError("already_done", ALREADY_FINISHED_MSG)
+
+        rc, text, payload = run_case(sample(tid), raise_done)
+        check("接口异常里这句话：同样标完成",
+              quiet_success(rc, text) and aligned(payload, tid))
+
+        tid = "td_fake_open_1"
+        rc, text, payload = run_case(sample(tid), lambda args: {
+            "items": [{"success": False, "errmsg": "仅待办创建者可更新"}],
+        })
+        check("别的拒绝不改快照，原话照报",
+              rc != 0 and still_open(payload, tid)
+              and "企业微信未接受" in text and "仅待办创建者可更新" in text)
+
+        tid = "td_fake_open_2"
+
+        def raise_auth(_args):
+            raise WecomError(850003, "权限未授予")
+
+        rc, text, payload = run_case(sample(tid), raise_auth)
+        check("权限过期不当成已经完成",
+              rc != 0 and still_open(payload, tid) and "企业微信未接受" in text
+              and "权限未授予" in text)
+
+        tid = "td_fake_open_3"
+        rc, text, payload = run_case(sample(tid), lambda args: {
+            "items": [{"success": False, "errmsg": "完成失败"}],
+        })
+        check("只提到完成、不是那句原话的，仍当失败",
+              rc != 0 and still_open(payload, tid) and "企业微信未接受" in text)
+
+        tid = "td_fake_ok_1"
+        rc, text, payload = run_case(sample(tid), lambda args: {
+            "items": [{"success": True, "todo_id": tid}],
+        })
+        check("正常完成仍然写入已完成且不报错",
+              quiet_success(rc, text) and aligned(payload, tid))
+
+        tid = "td_fake_bad_1"
+        os.makedirs(fetch_data.DATA_DIR, exist_ok=True)
+        with open(fetch_data.OUT_PATH, "w", encoding="utf-8") as f:
+            f.write("{这不是 json")
+        before = open(fetch_data.OUT_PATH, "r", encoding="utf-8").read()
+        use_cli(lambda args: {"items": [{"success": False, "errmsg": ALREADY_FINISHED_MSG}]})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = do_finish(tid, True)
+        after = open(fetch_data.OUT_PATH, "r", encoding="utf-8").read()
+        bad_text = buf.getvalue()
+        check("快照损坏时不覆盖，并说明已经完成但没写上",
+              rc != 0 and after == before and "没写上" in bad_text and "已经完成" in bad_text)
+    finally:
+        run_cli = saved_cli
+        fetch_data.OUT_PATH, fetch_data.DATA_DIR = old_out, old_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("完成态对齐自检 %d 通过 / %d 失败" % (ok, fail))
+    return 0 if fail == 0 else 1
+
+
 if __name__ == "__main__":
+    if os.environ.get("WECAL_TODO_FINISH_TEST") == "1":
+        sys.exit(finish_already_selftest())
     sys.exit(main())
