@@ -302,6 +302,12 @@ final class Recorder: ObservableObject {
     @Published private(set) var granted = Media.screenGranted
     /// 麦克风授权状态（发布出去，界面据此提示「这次只录画面」）
     @Published private(set) var micOK = Media.micGranted
+    /// 本进程里屏幕录制刚从「无」变成「有」：macOS 规定必须重启才真正生效。
+    /// 勾上之后 CGPreflight 立刻变 true，旧的 permCard 会消失 —— 不把「重启书办」
+    /// 留下来，用户就只剩一句「勾了也没用」。
+    @Published private(set) var needsRelaunch = false
+    /// 正在等麦克风授权弹窗（界面据此把「开始录制」换成「等待麦克风…」）
+    @Published private(set) var waitingMic = false
     /// 已框选的区域（屏幕采集坐标系：原点在主屏左上角、y 向下）
     @Published private(set) var region: CGRect?
     @Published var compressing = false
@@ -348,8 +354,6 @@ final class Recorder: ObservableObject {
     private var hangDetected = false
     /// 本次实际是否收声：设置里开了、但系统没授权时自动降级成只录画面
     private var audioThisRun = false
-    /// 正在等麦克风授权弹窗被点掉（此时不算录制中，但也不许重复点开始）
-    private var waitingMic = false
     /// 已经在走重启流程：连点两下不能起两个 helper
     private var relaunching = false
     /// 进录屏页的授权登记只做一次（每次启动）
@@ -413,9 +417,24 @@ final class Recorder: ObservableObject {
         if g != granted || m != micOK {
             onLog?("权限变化：屏幕录制 \(granted ? "有" : "无") → \(g ? "有" : "无")，"
                    + "麦克风 \(micOK ? "有" : "无") → \(m ? "有" : "无")")
+            // 勾上的那一瞬间：旧卡会消失，必须立刻换成「已勾上 · 重启」条，
+            // 否则「重启书办」那颗按钮跟着一起没了。
+            if g && !granted { needsRelaunch = true }
             granted = g
             micOK = m
+            if needsRelaunch && g {
+                statusLine = "已勾上屏幕录制 · 重启书办后生效"
+            }
         }
+    }
+
+    /// 失败卡要不要给「去开启权限 / 重启书办」。
+    /// 「先框选」「没副屏」「已有会话」跟系统隐私页无关，硬推过去只会让人更懵。
+    static func failNeedsScreenPrivacy(_ msg: String) -> Bool {
+        msg.contains("屏幕录制")
+            || msg.contains("勾上「书办」")
+            || msg.contains("改完权限")
+            || msg.contains("必须重启")
     }
 
     /// 每 2 秒自查一次权限。

@@ -121,10 +121,22 @@ final class AudioCapture: ObservableObject {
 
     // MARK: 起录
 
+    /// 统一的失败出口：phase、录音台收起、界面提示三条一起走。
+    ///
+    /// 以前只改 phase / onPhase，不走 onDrop —— 已经拒绝麦克风时点「录音」，
+    /// 屏上什么都不发生（只有 ui.log 一行），看着像按钮坏了。onDrop 接到
+    /// AudioBoard.recNote / 状态栏 / 提示卡，用户才能看见原因。
+    func fail(_ msg: String) {
+        phase = .failed(msg)
+        onPhase?(false)
+        onDrop?(msg)
+    }
+
     func start() {
         guard !phase.isBusy else { return }
         guard let dir = outDir else {
-            phase = .failed("没配好录音目录")
+            fail("没配好录音目录")
+            onLog?("录音起不来：没配好录音目录")
             return
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -139,7 +151,7 @@ final class AudioCapture: ObservableObject {
                 DispatchQueue.main.async { [weak self] in self?.awaitAuth() }
             }
         default:
-            phase = .failed("麦克风没授权：系统设置 → 隐私与安全性 → 麦克风，把书办勾上")
+            fail("麦克风没授权：系统设置 → 隐私与安全性 → 麦克风，把书办勾上")
             onLog?("录音起不来：麦克风未授权")
         }
     }
@@ -151,14 +163,12 @@ final class AudioCapture: ObservableObject {
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
         if status == .authorized { begin(); return }
         if status == .denied {
-            phase = .failed("麦克风没授权：系统设置 → 隐私与安全性 → 麦克风，把书办勾上")
-            onPhase?(false)
+            fail("麦克风没授权：系统设置 → 隐私与安全性 → 麦克风，把书办勾上")
             onLog?("录音起不来：授权被拒")
             return
         }
         if wait >= 20 {
-            phase = .failed("等了 20 秒没等到麦克风授权，再点一次「录音」吧")
-            onPhase?(false)
+            fail("等了 20 秒没等到麦克风授权，再点一次「录音」吧")
             onLog?("录音起不来：等授权超时")
             return
         }
@@ -197,8 +207,7 @@ final class AudioCapture: ObservableObject {
             onLog?("开始录音 → \(url.lastPathComponent)")
             tickStart()
         } catch {
-            phase = .failed("录音起不来：\(error.localizedDescription)")
-            onPhase?(false)
+            fail("录音起不来：\(error.localizedDescription)")
             onLog?("录音起不来：\(error.localizedDescription)")
         }
     }

@@ -223,18 +223,34 @@ struct AudioPanel: View {
             l.append("系统里没有可用的音频输出设备，接上耳机或音箱再试")
         }
         if case .failed(let m) = audio.state { l.append(m) }
+        // 麦克风拒绝 / 超时走的是 recNote（AudioCapture.fail → onDrop），
+        // 不进 ListenState —— 以前只写在状态栏，窄窗里一行就看不见了。
+        if !audio.recNote.isEmpty,
+           audio.recNote.contains("麦克风") || audio.recNote.contains("录音起不来")
+            || audio.recNote.contains("没配好录音") {
+            if !l.contains(audio.recNote) { l.append(audio.recNote) }
+        }
         return l
     }
 
     private func noticeCard(_ msg: String) -> some View {
-        card(tint: Theme.sched.opacity(0.07), border: Theme.sched.opacity(0.30)) {
+        let micFail = msg.contains("麦克风")
+        return card(tint: Theme.sched.opacity(0.07), border: Theme.sched.opacity(0.30)) {
             HStack(alignment: .top, spacing: PZ(6)) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(PF(11)).foregroundColor(Theme.sched)
                 Text(msg).font(PF(9.5)).foregroundColor(Theme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                if case .failed = audio.state {
+                if micFail {
+                    actionChip("去开启", color: Theme.sched) {
+                        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                            NSWorkspace.shared.open(u)
+                        }
+                        audio.onLog?("听录打开系统麦克风隐私页")
+                    }
+                    actionChip("知道了", color: Theme.inkSoft) { audio.dismissRecNote() }
+                } else if case .failed = audio.state {
                     actionChip("知道了", color: Theme.inkSoft) { audio.stop() }
                 }
             }

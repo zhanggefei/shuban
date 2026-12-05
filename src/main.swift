@@ -1419,7 +1419,9 @@ struct ContentView: View {
                 Text(store.hasAnyData ? "部分数据未同步" : "未同步到企微数据")
                     .font(Fnt.s(11.5, .semibold))
                     .foregroundColor(.white)
-                Text("\(e.module)授权已过期，需重新授权")
+                // 「去授权」只打开企微页；授权结果要等下次拉数才写进 data.json。
+                // 不把「回来点 ↻」说出来，人会以为勾上了就该立刻变绿。
+                Text("\(e.module)授权已过期 · 授权后回到这里点 ↻")
                     .font(Fnt.s(9.5))
                     .foregroundColor(.white.opacity(0.88))
             }
@@ -1436,7 +1438,7 @@ struct ContentView: View {
                         .background(Capsule().fill(Color.white))
                 }
                 .buttonStyle(.plain)
-                .help("在企业微信侧授予机器人「\(e.module)」权限")
+                .help("在企业微信侧授予机器人「\(e.module)」权限；回来后点 ↻ 刷新")
             }
         }
         .padding(.horizontal, S(10))
@@ -3623,6 +3625,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               "电平归一：静到 -160dB = 0，满格 ≈ 1，越响越大（-30dB → \(String(format: "%.2f", AudioCapture.norm(-30)))）")
         check(AudioCapture.tooShort(0.3) && !AudioCapture.tooShort(1.2),
               "短于 0.6 秒算误触（0.3 秒该丢，1.2 秒该留）")
+
+        // 麦克风拒绝必须进界面提示，不能只写 ui.log。
+        // 对抗：把 fail 里的 onDrop 拿掉，这一条立刻红。
+        audio.dismissRecNote()
+        audio.capture.fail("麦克风没授权：系统设置 → 隐私与安全性 → 麦克风，把书办勾上")
+        check(audio.recNote.contains("麦克风"),
+              "录音失败走 onDrop → recNote 能看见原因（实际「\(audio.recNote)」）")
+        if case .failed(let m) = audio.capture.phase {
+            check(m.contains("麦克风"), "phase 也是 failed（界面据此收起录音台）")
+        } else {
+            check(false, "phase 也是 failed（现在不是）")
+        }
+        audio.dismissRecNote()
+
+        // 录屏失败卡：只有权限类才推「去开启 / 重启」
+        check(Recorder.failNeedsScreenPrivacy("还差「屏幕录制」权限。勾上「书办」后点「重启书办」。"),
+              "屏幕录制权限失败 → 失败卡给隐私页入口")
+        check(Recorder.failNeedsScreenPrivacy("改完权限必须重启书办。"),
+              "黑帧自检那种「改完权限」也算权限类")
+        check(!Recorder.failNeedsScreenPrivacy("先框一块区域再开始。"),
+              "先框选 → 不推系统隐私页")
+        check(!Recorder.failNeedsScreenPrivacy("没检测到第二块屏幕，换「主屏」或「选区」。"),
+              "没副屏 → 不推系统隐私页")
+        check(!Recorder.failNeedsScreenPrivacy("已经有录屏会话在跑（pid 123）。"),
+              "已有会话 → 不推系统隐私页")
 
         // 曲目列表存档换到临时目录后再动列表
         audio.clearList()
