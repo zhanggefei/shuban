@@ -50,9 +50,13 @@ final class GlowHostingView<Content: View>: NSHostingView<Content> {
 final class ReminderCenter {
     static let shared = ReminderCenter()
     private var window: NSPanel?
+    /// 每弹一张卡加一。上一张的自动关闭到点时，不能把后弹出的这张一起关掉。
+    private var token = 0
 
     func show(item: ReminderItem, duration: Double = 22,
               onSnooze: ((Int) -> Void)? = nil) {
+        token += 1
+        let mine = token
         dismiss()
 
         let root = ReminderView(item: item, duration: duration,
@@ -91,7 +95,8 @@ final class ReminderCenter {
         NSSound(named: NSSound.Name("Glass"))?.play()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            self?.dismiss()
+            guard let self, self.token == mine else { return }
+            self.dismiss()
         }
     }
 

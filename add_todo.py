@@ -22,7 +22,9 @@ from datetime import datetime
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
-from fetch_data import OUT_PATH, TIME_FMT, WecomError, run_cli  # noqa: E402
+from fetch_data import (  # noqa: E402
+    TIME_FMT, SnapshotError, WecomError, insert_created_todo, locked_update, run_cli,
+)
 
 
 def parse_when(raw):
@@ -94,22 +96,13 @@ def main():
         "update_time": now,
     }
 
+    # 企业微信已经建好了。本地快照若读不出来，宁可少显示一会儿，
+    # 也不能用一份空日程把 data.json 换掉（以前解析失败会这么做）。
     try:
-        with open(OUT_PATH, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception:
-        payload = {"schedules": [], "todos": [], "errors": [], "demo": False,
-                   "schedules_ok": False, "todos_ok": True, "generated_at": now}
-
-    todos = payload.get("todos") or []
-    todos.insert(0, new_todo)
-    payload["todos"] = todos
-    payload["generated_at"] = now
-
-    tmp = OUT_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, OUT_PATH)
+        locked_update(lambda payload: insert_created_todo(payload, new_todo))
+    except SnapshotError as e:
+        print("已在企业微信创建，但本地快照没能合并：%s。点 ↻ 刷新即可看到" % e)
+        return 1
 
     tip = r.get("extra_info") or ""
     if d_type == "datetime":

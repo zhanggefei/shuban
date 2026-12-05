@@ -233,6 +233,24 @@ func parseTime(_ s: String) -> Date? {
     return nil
 }
 
+/// 进行中待办的排序键。无截止沉底；只标日期的排在同一天所有时刻之后。
+/// 直接比原字符串的话，"2026-12-05" 会排到 "2026-12-05 09:00:00" 前面，上午的事项被压下去。
+func deadlineSortKey(_ t: TodoItem) -> String {
+    if t.deadline.isEmpty { return "9999-99-99" }
+    if t.deadlineType == "datetime" || t.deadline.count > 10 { return t.deadline }
+    let day = t.date.isEmpty ? String(t.deadline.prefix(10)) : t.date
+    return day + " 99:99:99"
+}
+
+func todoPrecedes(_ a: TodoItem, _ b: TodoItem) -> Bool {
+    if a.isPending != b.isPending { return a.isPending }
+    let ka = deadlineSortKey(a)
+    let kb = deadlineSortKey(b)
+    if ka != kb { return ka < kb }
+    if a.updateTime != b.updateTime { return a.updateTime > b.updateTime }
+    return a.title < b.title
+}
+
 /// 企微返回 "englishname(中文名)"，界面只留中文名，无括号则原样
 func shortName(_ s: String) -> String {
     if let l = s.firstIndex(of: "("), let r = s.lastIndex(of: ")"), l < r {
@@ -428,7 +446,12 @@ final class Store: ObservableObject {
             let raw = try Data(contentsOf: url)
             let p = try JSONDecoder().decode(Payload.self, from: raw)
             payload = p
-            statusText = ""
+            // 成功读盘不能把底部正在显示的失败原因或「已改为…」清掉。
+            // 文件监听 3 秒一轮，以前一写完 data.json 这句话就没了，
+            // 新建失败看起来像「闪一下然后待办消失、也不说为什么」。
+            if statusText.hasPrefix("数据解析失败") || statusText.hasPrefix("未找到 data.json") {
+                statusText = ""
+            }
         } catch {
             statusText = "数据解析失败：\(error.localizedDescription)"
         }
@@ -490,7 +513,11 @@ final class Store: ObservableObject {
         clockObs = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.clock = Date() }
+            Task { @MainActor in
+                self?.clock = Date()
+                // 切回来或合盖再开时，5 秒定时器可能还没响，到点的提醒先补一次
+                self?.checkReminders()
+            }
         }
     }
 
@@ -498,13 +525,21 @@ final class Store: ObservableObject {
 
     private var reminderTimer: Timer?
     private var reminded: Set<String> = []
+    private var wakeObs: NSObjectProtocol?
 
     private var remindedKey: String { "wecal.reminded." + dayKey(Date()) }
 
     func startReminders() {
         reminded = Set(UserDefaults.standard.stringArray(forKey: remindedKey) ?? [])
+        loadSnoozes()
         reminderTimer?.invalidate()
         reminderTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkReminders() }
+        }
+        if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        wakeObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             Task { @MainActor in self?.checkReminders() }
         }
         checkReminders()
@@ -514,25 +549,32 @@ final class Store: ObservableObject {
     func checkReminders() {
         let now = Date()
 
-        // 先处理本地「稍后提醒」队列（延期用，见 snooze(todoId:minutes:)）
-        if let hit = snoozes.first(where: { $0.fireAt <= now.addingTimeInterval(1) }),
-           let t = mergedTodos.first(where: { $0.todoId == hit.todoId }) {
+        // 先处理本地「稍后提醒」队列（延期用，见 snooze(todoId:minutes:)）。
+        // 待办已经完成、删掉或还在同步的，把这条延期丢掉，不然它会一直占着队首。
+        if let hit = snoozes.first(where: { $0.fireAt <= now.addingTimeInterval(1) }) {
             snoozes.removeAll { $0.todoId == hit.todoId }
-            logUI("提醒弹卡（延后）「\(t.title)」→ \(Fmt.hhmm.string(from: hit.fireAt))")
-            showTodoReminder(t, now: now, at: hit.fireAt)
-            return
+            persistSnoozes()
+            if let t = mergedTodos.first(where: { $0.todoId == hit.todoId }),
+               !t.finished, !t.isPending {
+                logUI("提醒弹卡（延后）「\(t.title)」→ \(Fmt.hhmm.string(from: hit.fireAt))")
+                showTodoReminder(t, now: now, at: hit.fireAt)
+                return
+            }
         }
 
         // 待办：「提醒时间」是本人设定的时刻，**到点才弹**。
         // 扫描改成 5 秒一轮，窗口收进 [-10min, +2s]：提前只留 2 秒给定时器抖动，
         // 错过最多 10 分钟补发。之前提前 15 秒 + 20 秒轮询，实测能提前 8 秒弹，
         // 两次反馈「没生效」有一半都是弹早/弹晚造成的错觉。
-        for t in (payload?.todos ?? []) where !t.finished {
+        // 看合并后的列表：刚勾完成、刚改期的，不要再按磁盘上的旧时间弹。
+        for t in mergedTodos where !t.finished && !t.isPending {
             guard t.deadlineType == "datetime", let d = parseTime(t.deadline) else { continue }
             let seconds = d.timeIntervalSince(now)
             guard seconds > -600, seconds <= 2 else { continue }
-            let key = "todo|" + t.title + "|" + t.deadline
-            guard !reminded.contains(key) else { continue }
+            let idPart = t.todoId.isEmpty ? t.title : t.todoId
+            let key = "todo|" + idPart + "|" + t.deadline
+            let legacy = "todo|" + t.title + "|" + t.deadline
+            guard !reminded.contains(key), !reminded.contains(legacy) else { continue }
             reminded.insert(key)
             UserDefaults.standard.set(Array(reminded), forKey: remindedKey)
             // 留痕：不然「改了时间到底有没有弹」永远说不清（此前被问过一次的）
@@ -542,31 +584,56 @@ final class Store: ObservableObject {
             return
         }
 
-        // 日程：开始前 15 分钟内
+        // 日程：开始前 15 分钟内；已经开始但不超过 10 分钟的补一次
+        // （合盖睡过点，醒来会还在这个窗口里）。全天日程没有「开始前 15 分钟」，
+        // 按 00:00 算会在前一天 23:45 弹，所以跳过。
         for s in (payload?.schedules ?? []).filter({ $0.own }) {
+            if s.allDay { continue }
             guard let b = parseTime(s.begin) else { continue }
             let seconds = b.timeIntervalSince(now)
-            guard seconds > 0, seconds <= 15 * 60 else { continue }
+            guard seconds > -600, seconds <= 15 * 60 else { continue }
             let key = s.subject + "|" + s.begin
             guard !reminded.contains(key) else { continue }
             reminded.insert(key)
             UserDefaults.standard.set(Array(reminded), forKey: remindedKey)
-            logUI("提醒弹卡（日程）「\(s.subject)」\(s.begin) 提前 \(Int(seconds / 60)) 分钟")
-            ReminderCenter.shared.show(item: reminderItem(s, minutes: Int(seconds / 60)))
+            logUI("提醒弹卡（日程）「\(s.subject)」\(s.begin) "
+                  + (seconds >= 0 ? "提前 \(Int(seconds / 60)) 分钟" : "补发，已开始 \(Int(-seconds / 60)) 分钟"))
+            var item = reminderItem(s, minutes: max(0, Int(seconds / 60)))
+            if seconds <= 0 { item.caption = "已经开始" }
+            ReminderCenter.shared.show(item: item)
             return
         }
     }
 
     // MARK: 提醒卡上的「延期」
 
-    private struct Snooze {
+    private struct Snooze: Codable {
         let todoId: String
         let fireAt: Date
     }
 
     /// 本地稍后提醒队列。企业微信不允许机器人改他自己建的待办（860024），
     /// 那种情况改不了截止时间，只能在小组件里自己盯一个时间点重新弹卡。
+    /// 必须落盘：这种待办恰恰改不了企微时间，重启（或点「重启书办」）之后
+    /// 内存队列没了，原截止时间又已经过了，提醒就再也不会响。
     private var snoozes: [Snooze] = []
+    private let snoozeDefaultsKey = "wecal.snoozes"
+
+    private func loadSnoozes() {
+        guard let data = UserDefaults.standard.data(forKey: snoozeDefaultsKey),
+              let arr = try? JSONDecoder().decode([Snooze].self, from: data) else { return }
+        // 退出超过 3 小时的不再补弹，避免第二天打开被一串过期提醒淹没
+        let cutoff = Date().addingTimeInterval(-3 * 3600)
+        let kept = arr.filter { $0.fireAt > cutoff }
+        snoozes = kept
+        if kept.count != arr.count { persistSnoozes() }
+    }
+
+    private func persistSnoozes() {
+        if let data = try? JSONEncoder().encode(snoozes) {
+            UserDefaults.standard.set(data, forKey: snoozeDefaultsKey)
+        }
+    }
 
     /// `at` 是「本地稍后提醒」的场景（企微里改不了的待办）：截止时间没动，
     /// 卡上要显示延到几点，而不是那条已经过期的原时间。
@@ -620,6 +687,7 @@ final class Store: ObservableObject {
             // 覆盖而非追加：同一待办只留最近一次延期
             snoozes.removeAll { $0.todoId == todoId }
             snoozes.append(Snooze(todoId: todoId, fireAt: target))
+            persistSnoozes()
             flash("已稍后提醒 \(hhmm) · 企微里的截止时间不变")
         }
     }
@@ -692,11 +760,11 @@ final class Store: ObservableObject {
                     self.logUI("add_todo 「\(title)」成功")
                 } else {
                     self.pendingTodos.removeAll { $0.todoId == draft.todoId }   // 失败撤回
-                    self.statusText = self.footerIsError(text) || text.isEmpty
-                        ? (text.isEmpty ? "写入企业微信失败" : text) : text
-                    self.logUI("add_todo 「\(title)」失败：\(text)")
                     self.load(force: true)
-                    let shown = self.statusText
+                    // 读盘不能盖掉失败原因（load 成功时不再清 statusText，这里仍放在后面，双保险）
+                    let shown = text.isEmpty ? "写入企业微信失败" : text
+                    self.statusText = shown
+                    self.logUI("add_todo 「\(title)」失败：\(text)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                         if self?.statusText == shown { self?.statusText = "" }
                     }
@@ -735,25 +803,31 @@ final class Store: ObservableObject {
             p.standardOutput = pipe
             p.standardError = pipe
             var out = ""
+            var rc: Int32 = -1
             do {
                 try p.run()
                 out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
                 p.waitUntilExit()
+                rc = p.terminationStatus
             } catch {
                 out = "操作失败：" + error.localizedDescription
             }
             let text = out.trimmingCharacters(in: .whitespacesAndNewlines)
+            let code = rc
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
                 self.busyTodo = false
                 // 先读盘再清覆盖层，同一轮里完成，界面不会闪回旧值
                 self.load(force: true)
                 self.clearOptimistic(siteID)
-                if !text.isEmpty, !text.hasPrefix("已") {
-                    // 失败时脚本会把企业微信的原话带回来（如 860024 仅待办创建者可更新），不做粉饰
-                    self.statusText = text
-                    self.logUI("edit_todo \(args.joined(separator: " ")) 失败：\(text)")
-                    let shown = self.statusText
+                // 退出码必须看。「已新建…但旧的没删掉」也以「已」开头，
+                // 只看前缀会把这句警告吞掉，界面当完全成功。
+                let failed = code != 0 || (!text.isEmpty && !text.hasPrefix("已"))
+                let warn = !failed && (text.contains("没删掉") || text.contains("两条同名"))
+                if failed || warn {
+                    let shown = text.isEmpty ? "操作失败（退出码 \(code)）" : text
+                    self.statusText = shown
+                    self.logUI("edit_todo \(args.joined(separator: " ")) \(failed ? "失败" : "部分成功")：\(shown)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
                         if self?.statusText == shown { self?.statusText = "" }
                     }
@@ -771,12 +845,20 @@ final class Store: ObservableObject {
         syncingIds.remove(id)
     }
 
+    /// 刚建、企业微信 id 还没回来的条目不能改。以前会说成「只有创建者能改」，像是权限问题。
+    func blockPending(_ t: TodoItem) -> Bool {
+        guard t.isPending else { return false }
+        flash("这条还在同步到企业微信，稍后再改", hold: 4)
+        return true
+    }
+
     /// 标记完成 / 取消完成。同一个勾选框：没勾就标完成，已完成的走「重新打开」。
     ///
     /// 所有写操作都遵循同一套：**先改界面、再后台同步**（2026-11-21 需求）。
     /// 界面改动记在 optimistic 里，脚本回来时由 clearOptimistic 撤掉：
     /// 成功时磁盘已是新值，撤掉无感；失败时撤掉就是自动回滚。
     func finishTodo(_ t: TodoItem) {
+        if blockPending(t) { return }
         if t.finished {
             reopenTodo(t)
             return
@@ -797,6 +879,7 @@ final class Store: ObservableObject {
     /// 「待办已被完成过」，update 根本没有状态字段），所以只能按原标题、原截止时间
     /// 新建一条未完成的，再删掉这条已完成的 —— 2026-11-21 选定这个口径。
     func reopenTodo(_ t: TodoItem) {
+        if blockPending(t) { return }
         guard t.finished else { return }
         guard t.editable else {
             statusText = "这条是「\(t.creator.isEmpty ? "企微客户端" : t.creator)」建的，"
@@ -812,6 +895,7 @@ final class Store: ObservableObject {
 
     /// 改标题。企业微信的 update 接口字段都可选，只传 title 不会动到截止时间/参与人。
     func renameTodo(_ t: TodoItem, to title: String) {
+        if blockPending(t) { return }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean != t.title else { return }
         guard t.editable else {
@@ -825,6 +909,7 @@ final class Store: ObservableObject {
 
     /// 删除待办（企业微信里一并删掉，不可撤销）
     func deleteTodo(_ t: TodoItem) {
+        if blockPending(t) { return }
         guard t.editable else {
             statusText = "「\(t.creator.isEmpty ? "企微客户端" : t.creator)」建的这一条，机器人无权删除"
             return
@@ -835,6 +920,7 @@ final class Store: ObservableObject {
     }
 
     func setTodoDeadline(_ t: TodoItem, _ value: String) {
+        if blockPending(t) { return }
         guard t.editable else {
             statusText = t.todoId.isEmpty
                 ? "这条待办没有企业微信 ID，点 ↻ 刷新后可编辑"
@@ -1025,13 +1111,8 @@ final class Store: ObservableObject {
     }
 
     var openTodos: [TodoItem] {
-        mergedTodos.filter { !$0.finished }.sorted { a, b in
-            // 刚建的排最前，让「已经成功」这个感觉立刻成立
-            if a.isPending != b.isPending { return a.isPending }
-            let da = a.date.isEmpty ? "9999-99-99" : a.date
-            let db = b.date.isEmpty ? "9999-99-99" : b.date
-            return da < db
-        }
+        // 刚建的排最前；同一天里按截止时刻，不按日期把上午压到「只标日期」后面
+        mergedTodos.filter { !$0.finished }.sorted(by: todoPrecedes)
     }
 
     /// 已完成的待办，按完成时间倒序（取数时已限量，不会无限增长）
@@ -1070,7 +1151,7 @@ final class Store: ObservableObject {
     }
 
     var selectedTodos: [TodoItem] {
-        (todosByDay[dayKey(selectedDay)] ?? []).sorted { $0.deadline < $1.deadline }
+        (todosByDay[dayKey(selectedDay)] ?? []).sorted(by: todoPrecedes)
     }
 
     var permError: PayloadError? { (payload?.errors ?? []).first { $0.code == "850003" } }
@@ -1592,7 +1673,9 @@ struct ContentView: View {
                 // 「我的/全部」只影响日程，放到日程页；待办页这个位置给「进行中/已完成」
                 if store.tab == 0 { scopeToggle } else { todoFilterToggle }
                 // 统计条删掉后，这个标签成了「已过期」唯一的出口，两个 tab 都留着
-                if store.overdueCount > 0 && store.todoFilter == 0 {
+                // 本日页也要能看见逾期数。以前绑在「进行中」筛选上，
+                // 去过一次「已完成」再回到日程，这个数字就没了。
+                if store.overdueCount > 0 && (store.tab == 0 || store.todoFilter == 0) {
                     Text("已过期 \(store.overdueCount)")
                         .font(Fnt.s(10, .semibold))
                         .foregroundColor(Theme.warn)
@@ -2226,11 +2309,13 @@ struct ContentView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(done
-                  ? (t.editable ? "点一下重新打开（企微里换成一条新的未完成待办）"
-                                : "已完成 · 这条是企微客户端建的，撤销请到客户端操作")
-                  : (t.editable ? "标记完成，同步到企业微信"
-                                : "这条由你在企微创建，机器人无权修改"))
+            .help(t.isPending
+                  ? "正在同步到企业微信，稍后再改"
+                  : (done
+                     ? (t.editable ? "点一下重新打开（企微里换成一条新的未完成待办）"
+                                   : "已完成 · 这条是企微客户端建的，撤销请到客户端操作")
+                     : (t.editable ? "标记完成，同步到企业微信"
+                                   : "这条由你在企微创建，机器人无权修改")))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(t.title)
@@ -2349,9 +2434,10 @@ struct ContentView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(done || !t.editable)
-        .help(t.editable ? "修改截止时间，同步到企业微信"
-                         : "这条由你在企微创建，机器人无权修改")
+        .disabled(done || t.isPending || !t.editable)
+        .help(t.isPending ? "正在同步到企业微信，稍后再改"
+                          : (t.editable ? "修改截止时间，同步到企业微信"
+                                        : "这条由你在企微创建，机器人无权修改"))
         .popover(isPresented: Binding(
             get: { editingDeadlineFor == t.id },
             set: { if !$0 { editingDeadlineFor = nil } }),
