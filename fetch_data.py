@@ -812,14 +812,24 @@ def net_env_selftest():
         check("WECOM_CLI_KEEP_PROXY=1 时原样保留（企业内网出口留的口子）",
               env2.get("https_proxy") == "http://127.0.0.1:9098")
         restore()
-        os.environ.pop("http_proxy", None)
-        os.environ.pop("https_proxy", None)
-        os.environ.pop("HTTPS_PROXY", None)
-        os.environ.pop("ALL_PROXY", None)
-        os.environ.pop("WECOM_CLI_KEEP_PROXY", None)
+        # 清到「真的没有代理」：连 NO_PROXY 一起清。
+        # 只清代理、不清 NO_PROXY 的话，本机这种形态（launchctl 注入了 58 个国内域名的
+        # NO_PROXY，共 139 条）会让这条永远红 —— 红的原因不是代码多加了什么，
+        # 而是环境里本来就带着这份名单。
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+                  "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+                  "WECOM_CLI_KEEP_PROXY"):
+            os.environ.pop(k, None)
         env3 = _cli_env()
         check("环境本来没代理时不乱加 NO_PROXY",
               "NO_PROXY" not in env3 and "no_proxy" not in env3)
+        # 本机常态的另一种组合：没有代理，但有 NO_PROXY 名单。
+        # 这份名单留着无害（没有代理，它不起作用），但绝不能被改成 * ——
+        # 改成 * 就等于把「按域名分流」这件事抹掉了，日后真配了代理会全直连。
+        os.environ["NO_PROXY"] = ".fit2cloud.cn,.qq.com"
+        env4 = _cli_env()
+        check("环境自带 NO_PROXY 而没代理时原样留着，不覆盖成 *",
+              env4.get("NO_PROXY") == ".fit2cloud.cn,.qq.com")
     finally:
         restore()
 
