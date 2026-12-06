@@ -5,7 +5,9 @@
 #       ./install_autostart.sh uninstall 卸载
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
-APP="$DIR/build/书办.app"
+# 开机启动指向装好的那份；只有还没装（或特意不装）时才退回仓库里的构建产物。
+APP="/Applications/书办.app"
+[ -d "$APP" ] || APP="$DIR/build/书办.app"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 W_PLIST="$AGENT_DIR/com.zhanggefei.shuban.plist"
 R_PLIST="$AGENT_DIR/com.zhanggefei.shuban.refresh.plist"

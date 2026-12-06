@@ -60,5 +60,23 @@ else
   codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 fi
 
+# 产物只留一份：/Applications/书办.app。
+# ⚠️ 别把 .app 留在仓库目录里 —— Spotlight 会把它和装好的那份并成两个同名图标，
+# 点哪个全凭运气（2026-12-06 就是这么撞上的）。`.metadata_never_index` 实测挡不住
+# （把 .app 放回去 6 秒又被索引），所以 build/书办.app 换成一指过去软链：脚本里的
+# 老路径照旧能用，Spotlight 只认 /Applications 那一处。
+if [ -w /Applications ] && [ -z "${WECAL_NO_INSTALL:-}" ]; then
+  # 正在跑也能换：先把旧包挪开（改名是原子的，跑着的进程靠 inode 继续活），再放新的。
+  if [ -e "/Applications/书办.app" ]; then
+    rm -rf "/Applications/.书办.app.old"
+    mv "/Applications/书办.app" "/Applications/.书办.app.old"
+  fi
+  ditto "$APP" "/Applications/书办.app"
+  rm -rf "/Applications/.书办.app.old"
+  rm -rf "$APP"
+  ln -s /Applications/书办.app "$APP"
+  echo "已安装：/Applications/书办.app（build/书办.app 是指向它的软链）"
+fi
+
 echo "== 完成 =="
 echo "$APP"
