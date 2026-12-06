@@ -2785,7 +2785,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.backgroundColor = .clear
         p.isOpaque = false
         p.hasShadow = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        // 不带 fullScreenAuxiliary：那个标志会把面板抬进别人的全屏空间，盖住幻灯片。
+        // 同空间放映靠 FullscreenWatch 再藏，见 FullscreenYield。
+        p.collectionBehavior = ShubanWindows.panelBehavior
         p.contentView = host
         // 挂个身份牌：录屏窗要靠它认出「自己那一扇现在在不在屏幕上」，
         // 决定要不要每两秒去盘一遍成片目录（见 RecordPanel.paneIsOpen）。
@@ -2808,6 +2810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func openFeature(_ f: FeaturePane, front: Bool = true) -> Panel {
         if let p = featurePanels[f.rawValue] {
             if front {
+                guard revealIfClear(f.frameKey) else { return p }
                 if p.isMiniaturized { p.deminiaturize(nil) }
                 p.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
@@ -2846,10 +2849,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if store.pinned { p.level = .floating; p.isFloatingPanel = true }
         featurePanels[f.rawValue] = p
         if front {
-            p.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if revealIfClear(f.frameKey) {
+                p.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
-        store.logUI("打开\(f.title)窗口 \(Int(p.frame.width))×\(Int(p.frame.height))")
+        let held = !FullscreenWatch.shared.mayReveal
+        store.logUI("打开\(f.title)窗口 \(Int(p.frame.width))×\(Int(p.frame.height))"
+                    + (held ? "（放映中，先不盖上去）" : ""))
         return p
     }
 
@@ -2862,12 +2869,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 但**录音必须收尾**：窗一关，录音台就看不见了，还在录就是偷偷录 —— 录到的存下来再停。
         if f == .audio { audio.yieldRecording(to: "关闭听录窗口") }
         saveFrame(p)
+        // 放映期间关掉的，结束时不要再自动摊开。
+        FullscreenWatch.shared.forget(f.frameKey)
         p.orderOut(nil)
         let tail = (f == .audio && audio.state.isBusy) ? "（播放继续）" : ""
         store.logUI("关闭\(f.title)窗口\(tail)")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 验收钩子：全屏让路的判断表，不建窗口
+        if ProcessInfo.processInfo.environment["WECAL_FULLSCREEN_TEST"] == "1" {
+            FullscreenYield.runSelfTest()   // 内部 exit(0/1)，不返回
+            return
+        }
         // 验收钩子：记事本数据层的用例表，临时目录里跑，不建窗口
         if ProcessInfo.processInfo.environment["WECAL_NOTES_TEST"] == "1" {
             NoteStore.runSelfTest()   // 内部 exit(0/1)，不返回
@@ -2927,9 +2941,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if f != p.frame { p.setFrame(f, display: false) }
         }
         store.applyZoom(p.contentView?.frame.width ?? width, p.contentView?.frame.height ?? height)
-        p.orderFrontRegardless()
-
         panel = p
+        startFullscreenWatch()
+        if FullscreenWatch.shared.mayReveal {
+            p.orderFrontRegardless()
+        } else {
+            // 启动时放映已经在进行：这扇窗本来要出现，先记下，结束再摊开。
+            FullscreenWatch.shared.holdUntilClear(Self.frameKey)
+            store.logUI("启动时正在全屏放映，日历窗先让开")
+        }
+
         // 录制期间把书办主面板也标成「不参与屏幕采集」：界面照常看得见，
         // 但成片里不会出现（sharingType 就是系统为这事留的正门）。
         recorder.mainWindow = p
@@ -3192,6 +3213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         store.onHide = { [weak self] in
             guard let self = self, let p = self.panel else { return }
+            // 放映期间最小化的，结束时不要再自动摊开；被激活路径弹起来也要塞回去。
+            FullscreenWatch.shared.noteUserMinimized(Self.frameKey)
             p.miniaturize(nil)
         }
         store.onOpenFeature = { [weak self] f in self?.openFeature(f) }
@@ -3208,12 +3231,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             openFeature(f)
             store.logUI("重启回来 → 重新打开\(f.title)窗口")
         }
-        // 刚点过「重启书办」：等界面稳住再把窗口摆到前面，否则重启成功了也像「什么都没发生」
+        // 刚点过「重启书办」：等界面稳住再把窗口摆到前面，否则重启成功了也像「什么都没发生」。
+        // 放映还在就先不摆，结束时按让路名单回来。
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, self.store.justRelaunched else { return }
-            self.bringToFront()
-            NSApp.activate(ignoringOtherApps: true)
-            self.store.logUI("重启完成：日历窗已展开")
+            if FullscreenWatch.shared.mayReveal {
+                self.bringToFront()
+                NSApp.activate(ignoringOtherApps: true)
+                self.store.logUI("重启完成：日历窗已展开")
+            } else {
+                FullscreenWatch.shared.holdUntilClear(Self.frameKey)
+                self.store.logUI("重启完成：正在放映，日历窗等放映结束再出现")
+            }
         }
 
         // 验收钩子：真往正文里按一次回车，看它有没有变成换行。
@@ -5091,7 +5120,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Task { @MainActor [weak self] in
             guard let self, let w = notification.object as? NSWindow,
                   Self.bringsAppToFront(w, notes: self.featurePanel(.notes)) else { return }
+            // 放映期间不要为了菜单去激活：激活会把全屏空间扯回来。
+            guard FullscreenWatch.shared.mayReveal else { return }
             if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        }
+    }
+
+    /// 点 Dock 时系统可能先把最小化的窗展开，回调比 applicationDidBecomeActive 更早。
+    /// 放映还在就把刚弹起来的那扇按让路规则再处理一遍。
+    nonisolated func windowDidDeminiaturize(_ notification: Notification) {
+        Task { @MainActor in
+            FullscreenWatch.shared.refresh()
         }
     }
 
@@ -5269,17 +5308,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func formatStrike(_ sender: Any?) { formatOp(.strike) }
     @objc private func formatClear(_ sender: Any?) { formatOp(.clear) }
 
-    /// 用 ⌘Tab 或点程序坞切回本应用时，把最小化/隐藏的窗口唤回
+    /// 用 ⌘Tab 或点程序坞切回本应用时，把最小化/隐藏的窗口唤回。
+    /// 别人正在全屏放映时不唤回：系统有时会先把最小化的窗弹起来，这里马上再判一次，塞回去。
     func applicationDidBecomeActive(_ notification: Notification) {
-        // 被其他窗口遮挡时 isVisible 仍为 true，必须无条件提到最前，
-        // 否则点 Dock 图标无法把压在下面的小组件提回来
-        bringToFront()
+        FullscreenWatch.shared.refresh()
+        if FullscreenWatch.shared.mayReveal {
+            // 被其他窗口遮挡时 isVisible 仍为 true，必须提到最前，
+            // 否则点 Dock 图标无法把压在下面的小组件提回来
+            bringToFront()
+        } else {
+            DispatchQueue.main.async { FullscreenWatch.shared.refresh() }
+        }
     }
 
-    /// 点 Dock 图标时，若窗口已被隐藏则重新显示
+    func applicationDidResignActive(_ notification: Notification) {
+        // 切到放映的那个 app 时马上让路，不等 0.25 秒的轮询
+        FullscreenWatch.shared.refresh()
+    }
+
+    /// 点 Dock 图标时，若窗口已被隐藏则重新显示。
+    /// 返回 true：系统不要再替我们做一遍「把最小化的窗展开」，放映期间那一下会盖住幻灯片。
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // flag 为 true 也可能只是「在屏幕上但被压住」，一律提到最前
-        bringToFront()
+        FullscreenWatch.shared.refresh()
+        if FullscreenWatch.shared.mayReveal {
+            // flag 为 true 也可能只是「在屏幕上但被压住」，一律提到最前
+            bringToFront()
+        } else {
+            DispatchQueue.main.async { FullscreenWatch.shared.refresh() }
+        }
         return true
     }
 
@@ -5293,7 +5349,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let img = NSImage(systemSymbolName: "calendar", accessibilityDescription: "书办")
             img?.isTemplate = true
             b.image = img
-            b.toolTip = "书办（左键显示/隐藏，右键更多）"
+            b.toolTip = FullscreenWatch.shared.mayReveal
+                ? "书办（左键显示/隐藏，右键更多）"
+                : "书办（全屏放映中，先不挡画面）"
             b.target = self
             b.action = #selector(statusBarClicked)
             b.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -5311,25 +5369,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleVisibility() {
         guard let p = panel else { return }
-        // 被其他窗口压住时 occlusionState 不含 .visible，此时应当「提上来」而不是「藏起来」
+        // 被其他窗口压住时 occlusionState 不含 .visible。平时这是「提上来」。
+        // 放映中被挡住是正常的，不能拿这个当理由把窗盖回幻灯片上。
         let onScreen = p.isVisible && !p.isMiniaturized
         let unobscured = p.occlusionState.contains(.visible)
-        if onScreen && unobscured {
+        switch FullscreenWatch.shared.statusClick(onScreen: onScreen, unobscured: unobscured) {
+        case .hide:
+            // 放映中窗口还露在幻灯片上，用户这一下是要它走开，结束时别再自动摊开。
+            if !FullscreenWatch.shared.mayReveal {
+                FullscreenWatch.shared.forget(Self.frameKey)
+            }
             p.orderOut(nil)
-        } else {
+        case .raise:
             bringToFront()
+        case .ignore:
+            break
         }
     }
 
     /// 把窗口提到最前（含从最小化/被遮挡状态恢复）。子功能窗口开着就一起提，
     /// 否则从别的应用切回来时它们会被压在主面板底下，看着像丢了。
+    ///
+    /// 别人正在全屏放映时整段不做：不 deminiaturize，也不 orderFront。
+    /// applicationDidBecomeActive、applicationShouldHandleReopen、状态栏、日历菜单都从这里过。
     func bringToFront() {
         guard let p = panel else { return }
+        guard FullscreenWatch.shared.mayReveal else { return }
         if p.isMiniaturized { p.deminiaturize(nil) }
         p.orderFrontRegardless()
         for w in featurePanels.values where w.isVisible {
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.orderFrontRegardless()
+        }
+    }
+
+    /// 放映没结束就不要把这扇窗摆上去。调用方是明着要打开它（菜单、快捷键），
+    /// 先记进让路名单；若它正摊在屏幕上，立刻 orderOut，不等下一拍轮询。
+    private func revealIfClear(_ id: String) -> Bool {
+        guard FullscreenWatch.shared.mayReveal else {
+            FullscreenWatch.shared.holdUntilClear(id)
+            if let w = windowForYield(id), w.isVisible, !w.isMiniaturized {
+                w.orderOut(nil)
+            }
+            return false
+        }
+        return true
+    }
+
+    private func startFullscreenWatch() {
+        FullscreenWatch.shared.start(
+            snapshot: { [weak self] in self?.yieldSnapshot() ?? [] },
+            apply: { [weak self] d in self?.applyFullscreen(d) }
+        )
+    }
+
+    private func yieldSnapshot() -> [FullscreenYield.WindowState] {
+        var list: [FullscreenYield.WindowState] = []
+        func add(_ w: NSWindow?, _ id: String) {
+            guard let w else { return }
+            list.append(FullscreenYield.WindowState(
+                id: id,
+                shown: w.isVisible && !w.isMiniaturized,
+                miniaturized: w.isMiniaturized))
+        }
+        add(panel, Self.frameKey)
+        for f in FeaturePane.allCases {
+            add(featurePanels[f.rawValue], f.frameKey)
+        }
+        return list
+    }
+
+    private func windowForYield(_ id: String) -> NSWindow? {
+        if id == Self.frameKey { return panel }
+        return featurePanels.values.first { $0.identifier?.rawValue == id }
+    }
+
+    private func applyFullscreen(_ d: FullscreenYield.Decision) {
+        if d.entered {
+            store.logUI("全屏放映中，书办先让开")
+            statusItem?.button?.toolTip = "书办（全屏放映中，先不挡画面）"
+            ReminderCenter.shared.parkForSlideshow()
+        }
+        for id in d.hide {
+            // 跟手动关窗同一条规矩：笔记别丢最后半秒，听录别在窗看不见时继续录音。
+            // 播放不在这里停 —— 关着窗继续听，是听录本来的用法。
+            if id == FeaturePane.notes.frameKey { notes.saveNow() }
+            if id == FeaturePane.audio.frameKey { audio.yieldRecording(to: "全屏放映，听录窗口先让开") }
+            windowForYield(id)?.orderOut(nil)
+        }
+        for id in d.reminiaturize {
+            guard let w = windowForYield(id), !w.isMiniaturized else { continue }
+            w.miniaturize(nil)
+        }
+        if d.yielding {
+            recorder.noteSlideshow(true)
+        }
+        if d.left {
+            for id in d.restore {
+                guard let w = windowForYield(id) else { continue }
+                if w.isMiniaturized { w.deminiaturize(nil) }
+                w.orderFrontRegardless()
+            }
+            recorder.noteSlideshow(false)
+            ReminderCenter.shared.unparkAfterSlideshow()
+            statusItem?.button?.toolTip = "书办（左键显示/隐藏，右键更多）"
+            store.logUI(d.restore.isEmpty ? "放映结束，没有需要摊开的书办窗口" : "放映结束，恢复让开前的窗口")
         }
     }
 
@@ -5356,6 +5500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func showCalendar() {
+        guard revealIfClear(Self.frameKey) else { return }
         bringToFront()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -5391,9 +5536,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func buildStatusMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let showHide = menu.addItem(withTitle: (panel.isVisible && !panel.isMiniaturized) ? "隐藏小组件" : "显示小组件",
+        let onScreen = panel.isVisible && !panel.isMiniaturized
+        let unobscured = panel.occlusionState.contains(.visible)
+        let click = FullscreenWatch.shared.statusClick(onScreen: onScreen, unobscured: unobscured)
+        let showTitle: String
+        switch click {
+        case .ignore: showTitle = "放映中已让开"
+        case .hide:   showTitle = "隐藏小组件"
+        case .raise:  showTitle = "显示小组件"
+        }
+        let showHide = menu.addItem(withTitle: showTitle,
                                    action: #selector(toggleVisibility), keyEquivalent: "")
         showHide.target = self
+        showHide.isEnabled = click != .ignore
 
         let pin = menu.addItem(withTitle: "窗口置顶", action: #selector(togglePin), keyEquivalent: "")
         pin.target = self
