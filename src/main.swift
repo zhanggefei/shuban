@@ -2573,6 +2573,15 @@ struct ContentView: View {
 /// 否则卡片顶部会空出一条，桌面壁纸透进来像蓝色标题栏
 final class BleedHostingView<Content: View>: NSHostingView<Content> {
     override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) }
+
+    /// 首点击必须直达控件。
+    ///
+    /// 书办每个窗都是 `nonactivatingPanel`：点它只让这扇窗变 key，app 仍旧待在后台。
+    /// 而 NSView 默认 `acceptsFirstMouse = false`，于是「窗口不是 key」时那一下点击
+    /// 只被用来把窗口变 key，按钮自己收不到 —— 表现为「点了没反应」。
+    /// 在别人的全屏 Space（PPT 放映）里更彻底：那个 Space 归放映方，书办窗口
+    /// 拿不住 key，于是**每一次**点击都被当成第一次吞掉，「—」永远点不动。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 struct VisualEffectBackground: NSViewRepresentable {
@@ -3194,8 +3203,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 最小化的窗口会从所有 Space 里被摘掉，全屏放映 PPT 时唤回就回不到当前 Space。
         store.onHide = { [weak self] in
             guard let self = self, let p = self.panel else { return }
+            // 留现场：这条日志是判断「点击被吞」还是「orderOut 没落地」的唯一证据。
+            let wasActive = NSApp.isActive
+            let wasKey = p.isKeyWindow
+            let onActiveSpace = p.isOnActiveSpace
             p.orderOut(nil)
-            self.store.logUI("隐藏主窗（orderOut；不走最小化，免得掉进别的 Space）")
+            self.store.logUI("隐藏主窗（orderOut）：点之前 app活跃=\(wasActive) 是key窗=\(wasKey)"
+                             + " 在当前空间=\(onActiveSpace) → 现在可见=\(p.isVisible)")
+            // orderOut 偶发被推迟（窗口挂在别人的全屏 Space 上时），补一枪不花什么
+            if p.isVisible {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak p] in
+                    guard let p, p.isVisible else { return }
+                    p.orderOut(nil)
+                    self.store.logUI("隐藏主窗：第一枪没落地，补第二枪 → 可见=\(p.isVisible)")
+                }
+            }
         }
         store.onOpenFeature = { [weak self] f in self?.openFeature(f) }
         setupStatusItem()
@@ -3458,6 +3480,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         //     Space」；全屏 Space 在背后，人就看不见它（`isVisible` 却是 true，所以特别难查）。
         //     `orderOut` 只摘显示、不改 Space 归属，配合 `canJoinAllSpaces` 才落在当前 Space 上。
         if let p = panel {
+            // 3b-0) 首点击必须直达控件：书办是 nonactivatingPanel，app 在后台时
+            //       （PPT 全屏放映就是这种状态）窗口拿不住 key，若 acceptsFirstMouse
+            //       还是默认的 false，每一次点击都只够把窗口变 key，按钮永远收不到。
+            check(p.contentView?.acceptsFirstMouse(for: nil) == true,
+                  "首点击直达按钮（书办在后台、PPT 全屏放映时点「—」也点得动）")
             p.orderOut(nil)
             check(!p.isVisible && !p.isMiniaturized,
                   "隐藏后：不在屏幕上，而且没有停在最小化态（停在最小化态，程序坞里就留一个点不回的缩略图）")

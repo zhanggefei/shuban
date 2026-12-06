@@ -35,6 +35,10 @@ struct ReminderItem {
 /// 窗口比卡片大一圈，多出来的透明区用来放外发光。
 /// 但透明区不该吃点击（会挡住底下窗口的标题栏），所以落在卡片矩形外的点击一律穿透。
 final class GlowHostingView<Content: View>: NSHostingView<Content> {
+    /// 提醒卡是「别人在前台时弹出来」的典型场景：默认首点击会被吞去激活窗口，
+    /// 于是第一次点「×」或「延期」没反应。同 BleedHostingView。
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let parent = superview else { return super.hitTest(point) }
         let local = convert(point, from: parent)
