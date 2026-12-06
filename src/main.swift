@@ -1338,7 +1338,7 @@ struct ContentView: View {
                     .animation(store.refreshing ? .linear(duration: 1).repeatForever(autoreverses: false) : .default,
                                value: store.refreshing)
                     featureMenu
-                    iconButton("minus") { store.onHide?() }.help("最小化到程序坞")
+                    iconButton("minus") { store.onHide?() }.help("隐藏（点菜单栏图标或程序坞图标找回）")
                 }
             }
             .padding(.horizontal, S(13))
@@ -3190,9 +3190,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        // 隐藏 = orderOut，不是 miniaturize。原因见 windowDidMiniaturize：
+        // 最小化的窗口会从所有 Space 里被摘掉，全屏放映 PPT 时唤回就回不到当前 Space。
         store.onHide = { [weak self] in
             guard let self = self, let p = self.panel else { return }
-            p.miniaturize(nil)
+            p.orderOut(nil)
+            self.store.logUI("隐藏主窗（orderOut；不走最小化，免得掉进别的 Space）")
         }
         store.onOpenFeature = { [weak self] f in self?.openFeature(f) }
         setupStatusItem()
@@ -3448,6 +3451,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let again = openFeature(f)
             check(again === first, "再打开\(f.title)还是原来那个窗口，没重建 → 选中项/滚动位置不丢")
             check(again.isVisible, "\(f.title)窗口重新显示")
+        }
+
+        // 3b) 「隐藏」不是「最小化」—— 这是全屏放映 PPT 时窗口唤不回来的根因。
+        //     最小化的窗口会退出所有 Space，`deminiaturize` 把它还原到「最小化那一刻的
+        //     Space」；全屏 Space 在背后，人就看不见它（`isVisible` 却是 true，所以特别难查）。
+        //     `orderOut` 只摘显示、不改 Space 归属，配合 `canJoinAllSpaces` 才落在当前 Space 上。
+        if let p = panel {
+            p.orderOut(nil)
+            check(!p.isVisible && !p.isMiniaturized,
+                  "隐藏后：不在屏幕上，而且没有停在最小化态（停在最小化态，程序坞里就留一个点不回的缩略图）")
+            bringToFront()
+            check(p.isVisible, "唤回后主窗回到可见")
+
+            // ⚠️ 不能真调 `miniaturize` 来验：后台 app 里对 NSPanel 调它常常是空操作
+            //    （第一版就这么写，`isMiniaturized` 一步都没进去，用例假红）。
+            //    改成直接喂一条「刚被最小化」的代理回调，验的是「改写这条规矩」本身。
+            p.orderFrontRegardless()
+            check(p.isVisible, "前提：窗口先显示出来")
+            windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: p))
+            var spin = 0
+            while p.isVisible && spin < 20 {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                spin += 1
+            }
+            check(!p.isVisible && !p.isMiniaturized,
+                  "收到最小化回调后改写成隐藏（\(spin * 50)ms 内不再可见，且不留最小化态）")
+            bringToFront()
+            check(p.isVisible, "改成隐藏之后照样唤得回")
+        } else {
+            check(false, "主窗不在，没法验隐藏 / 唤回")
         }
 
         // 4) 状态栏菜单（右键图标那个）：两个入口都在，且 on/off 跟着窗口开合走
@@ -5164,6 +5197,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// 「最小化」一律改写成「隐藏」——三条入口（组件上的「—」、⌘M、双击标题栏）都收在这里。
+    ///
+    /// ⚠️ 成因：窗口一旦 `miniaturize`，它就从**所有 Space** 里被摘掉了；
+    /// `deminiaturize` 会把它还原到「最小化那一刻所在的 Space」。全屏放映 PPT 时，
+    /// 那个 Space 在背后 —— 于是唤回看起来毫无反应（`isVisible` 确实变回 true 了，
+    /// 人在另一个 Space 上，就是看不到）。这就是「全屏 PPT 里最小化之后点不回来」。
+    ///
+    /// 而 `orderOut` 只摘显示、不改 Space 归属，配合已有的
+    /// `.canJoinAllSpaces` + `.fullScreenAuxiliary`，`orderFrontRegardless()` 才能
+    /// 在**当前** Space（包括全屏那个）里把它叫回来。
+    ///
+    /// 顺带的好处：不再在程序坞里留一个窗口缩略图。那个缩略图对 `nonactivatingPanel`
+    /// 本来也不可靠 —— 点了未必把 app 变成活跃态。现在找回只有两条确定的路：
+    /// 菜单栏图标、程序坞里的 app 图标（走 `applicationShouldHandleReopen`）。
+    nonisolated func windowDidMiniaturize(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow else { return }
+        // NSWindowDelegate 的回调本来就在主线程（AppKit 保证），不再切一次 `Task`：
+        // 切了以后 `orderOut` 会晚一拍，真机上表现为「窗口先掉进程序坞、再消失」的闪烁。
+        MainActor.assumeIsolated {
+            // ⚠️ 只在**真处于最小化态**时才 deminiaturize。对着一个没最小化的窗口调它，
+            //    会启动一次「还原」动画，动画结束时又把刚 orderOut 的窗口显示回来 ——
+            //    `WECAL_FEATURE_TEST` 里就是这么红的（窗口该消失却还 isVisible）。
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.orderOut(nil)
+            store.logUI("\(w.title.isEmpty ? "窗口" : w.title) 被最小化 → 改为隐藏"
+                        + "（最小化会退出所有 Space，全屏空间里唤不回）")
+        }
+    }
+
     private func setupMainMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
@@ -5325,11 +5387,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// 否则从别的应用切回来时它们会被压在主面板底下，看着像丢了。
     func bringToFront() {
         guard let p = panel else { return }
-        if p.isMiniaturized { p.deminiaturize(nil) }
+        // 先记下「叫之前」的状态：最小化=窗口不在任何 Space 上；不在当前空间=
+        // 被切到别的 Space（含别个 app 的全屏 Space）。这两种都要留现场，否则
+        // 下次再报「点不回来」又得从头猜。
+        let wasMini = p.isMiniaturized
+        let wasOnSpace = p.isOnActiveSpace
+        if wasMini { p.deminiaturize(nil) }
         p.orderFrontRegardless()
         for w in featurePanels.values where w.isVisible {
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.orderFrontRegardless()
+        }
+        if wasMini || !wasOnSpace {
+            store.logUI("唤回主窗：原状态 最小化=\(wasMini) 在当前空间=\(wasOnSpace)"
+                        + " → 现在 可见=\(p.isVisible) 最小化=\(p.isMiniaturized)"
+                        + " 在当前空间=\(p.isOnActiveSpace)")
         }
     }
 
