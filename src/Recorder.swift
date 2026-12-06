@@ -377,6 +377,11 @@ final class Recorder: ObservableObject {
     /// 悬浮条当前是否在屏上（验收钩子要确认「不入镜的那条确实画出来了」）
     var hudVisible: Bool { hud?.frame != nil }
 
+    /// 别人全屏放映时把录制条先拿下来，结束再放回去。录制本身不停。
+    func noteSlideshow(_ covered: Bool) {
+        hud?.setCovered(covered)
+    }
+
     /// 面板上那行「录什么」的摘要
     var targetText: String {
         switch range {
@@ -1040,7 +1045,8 @@ final class RecHUD {
         w.backgroundColor = .clear
         w.hasShadow = false
         w.level = .floating
-        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        // 不进别人的全屏空间。同空间放映时 FullscreenWatch 会先把它 orderOut。
+        w.collectionBehavior = ShubanWindows.panelBehavior
         // 关键：悬浮条要录制人看得见、但不能进成片
         w.sharingType = .none
         w.contentView = host
@@ -1048,8 +1054,20 @@ final class RecHUD {
             let vf = scr.visibleFrame
             w.setFrameOrigin(NSPoint(x: vf.midX - size.width / 2, y: vf.maxY - size.height - 18))
         }
-        w.orderFrontRegardless()
         window = w
+        if FullscreenWatch.shared.mayReveal {
+            w.orderFrontRegardless()
+        }
+    }
+
+    /// 放映中先从屏幕上拿掉。录制还在继续，结束时再放回原处，停止按钮还在。
+    func setCovered(_ on: Bool) {
+        guard let window else { return }
+        if on {
+            window.orderOut(nil)
+        } else if FullscreenWatch.shared.mayReveal {
+            window.orderFrontRegardless()
+        }
     }
 
     var frame: NSRect? { window?.frame }

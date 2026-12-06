@@ -53,11 +53,56 @@ final class ReminderCenter {
     /// 每弹一张卡加一。上一张的自动关闭到点时，不能把后弹出的这张一起关掉。
     private var token = 0
 
+    private struct Parked {
+        var item: ReminderItem
+        var duration: Double
+        var onSnooze: ((Int) -> Void)?
+        var at: Date
+    }
+
+    /// 正在显示的那一张，放映开始时要能原样收回来。
+    private var shownItem: ReminderItem?
+    private var shownSnooze: ((Int) -> Void)?
+    private var dismissAt: Date?
+    /// 放映期间先不弹。放映结束再补，至少再给 8 秒，免得整场幻灯片把提醒耗光。
+    private var parked: Parked?
+
     func show(item: ReminderItem, duration: Double = 22,
               onSnooze: ((Int) -> Void)? = nil) {
+        if !FullscreenWatch.shared.mayReveal {
+            parked = Parked(item: item, duration: duration, onSnooze: onSnooze, at: Date())
+            // 先记下再收窗。dismiss 不会清 parked。
+            if window != nil { dismiss() }
+            return
+        }
+        present(item: item, duration: duration, onSnooze: onSnooze)
+    }
+
+    /// 放映开始：屏幕上如果正有一张卡，先收起来，结束再按剩余时间补上。
+    func parkForSlideshow() {
+        if parked == nil, let item = shownItem {
+            let remain = max(8, dismissAt?.timeIntervalSinceNow ?? 8)
+            parked = Parked(item: item, duration: remain, onSnooze: shownSnooze, at: Date())
+        }
+        if window != nil { dismiss() }
+    }
+
+    /// 放映结束：把让路期间没弹成的那张补上。
+    func unparkAfterSlideshow() {
+        guard let p = parked else { return }
+        parked = nil
+        let left = max(8, p.duration - Date().timeIntervalSince(p.at))
+        present(item: p.item, duration: left, onSnooze: p.onSnooze)
+    }
+
+    private func present(item: ReminderItem, duration: Double,
+                         onSnooze: ((Int) -> Void)?) {
         token += 1
         let mine = token
         dismiss()
+        shownItem = item
+        shownSnooze = onSnooze
+        dismissAt = Date().addingTimeInterval(duration)
 
         let root = ReminderView(item: item, duration: duration,
                                 onClose: { [weak self] in self?.dismiss() },
@@ -78,8 +123,9 @@ final class ReminderCenter {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false            // 光晕由 SwiftUI 绘制，避免方框阴影
-        w.level = .screenSaver         // 盖住全屏应用也能看见
-        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        w.level = .screenSaver         // 平时盖住别的窗口
+        // 不进别人的全屏空间。同空间放映由 FullscreenWatch 把卡片先收起来，结束再补。
+        w.collectionBehavior = ShubanWindows.panelBehavior
         w.contentView = host
 
         if let scr = NSScreen.main {
@@ -96,6 +142,8 @@ final class ReminderCenter {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self, self.token == mine else { return }
+            // 已经收进放映让路名单的，别在这里清掉，结束时还要补弹。
+            if self.parked != nil { return }
             self.dismiss()
         }
     }
@@ -103,6 +151,9 @@ final class ReminderCenter {
     func dismiss() {
         window?.orderOut(nil)
         window = nil
+        shownItem = nil
+        shownSnooze = nil
+        dismissAt = nil
     }
 }
 
