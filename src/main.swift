@@ -328,7 +328,7 @@ final class Store: ObservableObject {
 
     /// 底部那行提示是不是错误（决定颜色和停留时长）
     func footerIsError(_ s: String) -> Bool {
-        for key in ["失败", "未找到", "无法", "无权", "缺少", "错误", "Traceback"] where s.contains(key) {
+        for key in ["失败", "未接受", "过期", "未找到", "无法", "无权", "缺少", "错误", "Traceback"] where s.contains(key) {
             return true
         }
         return false
@@ -762,7 +762,8 @@ final class Store: ObservableObject {
                     self.pendingTodos.removeAll { $0.todoId == draft.todoId }   // 失败撤回
                     self.load(force: true)
                     // 读盘不能盖掉失败原因（load 成功时不再清 statusText，这里仍放在后面，双保险）
-                    let shown = text.isEmpty ? "写入企业微信失败" : text
+                    let shown = text.contains("850003") ? "待办授权已过期，请重新授权" : (text.isEmpty ? "写入企业微信失败" : text)
+                    if text.contains("850003") { self.refresh(silent: true) }
                     self.statusText = shown
                     self.logUI("add_todo 「\(title)」失败：\(text)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
@@ -825,7 +826,8 @@ final class Store: ObservableObject {
                 let failed = code != 0 || (!text.isEmpty && !text.hasPrefix("已"))
                 let warn = !failed && (text.contains("没删掉") || text.contains("两条同名"))
                 if failed || warn {
-                    let shown = text.isEmpty ? "操作失败（退出码 \(code)）" : text
+                    let shown = text.contains("850003") ? "待办授权已过期，请重新授权" : (text.isEmpty ? "操作失败（退出码 \(code)）" : text)
+                    if text.contains("850003") { self.refresh(silent: true) }
                     self.statusText = shown
                     self.logUI("edit_todo \(args.joined(separator: " ")) \(failed ? "失败" : "部分成功")：\(shown)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
@@ -863,16 +865,15 @@ final class Store: ObservableObject {
             reopenTodo(t)
             return
         }
-        guard t.editable else {
-            statusText = t.todoId.isEmpty
-                ? "这条待办没有企业微信 ID，点 ↻ 刷新后可编辑"
-                : "企业微信限制：只有创建者能改，这条需在企微客户端操作"
+        guard !t.todoId.isEmpty else {
+            flash("缺少企业微信 ID，请刷新后再试")
             return
         }
         guard !syncingIds.contains(t.todoId) else { return }
-        optimistic[t.todoId] = t.with(status: "finished", userStatus: "finished",
+        // 创建者可整体完成，其他参与人只提交自己的完成状态。
+        optimistic[t.todoId] = t.with(status: t.editable ? "finished" : t.status, userStatus: "finished",
                                       updateTime: Fmt.iso.string(from: Date()))
-        runTodoEdit(["finish", t.todoId, "all"], siteID: t.todoId)
+        runTodoEdit(["finish", t.todoId, t.editable ? "all" : "self"], siteID: t.todoId)
     }
 
     /// 「恢复到未完成」。企业微信的完成状态不可逆（实测 finish 传 false 报
@@ -1021,6 +1022,7 @@ final class Store: ObservableObject {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/bash")
             p.arguments = [path]
+            let rc: Int32
             var out = ""
             let pipe = Pipe()
             p.standardOutput = pipe
@@ -1032,10 +1034,11 @@ final class Store: ObservableObject {
                 let data = pipe.fileHandleForReading.readDataToEndOfFile()
                 out = String(data: data, encoding: .utf8) ?? ""
                 p.waitUntilExit()
+                rc = p.terminationStatus
             } catch {
+                rc = -1
                 out = "启动失败：\(error.localizedDescription)"
             }
-            let rc = p.terminationStatus
             let result = out   // 并发闭包不能捕获可变变量（Swift 6 是硬错误）
             await MainActor.run { [weak self] in
                 guard let self = self else { return }
@@ -1043,7 +1046,7 @@ final class Store: ObservableObject {
                 self.refreshing = false
                 self.load(force: true)
                 // 权限类错误由底部状态栏按 errors 精确提示，这里只兜底其他异常
-                if rc == 0 || result.contains("850003") {
+                if rc == 0 || (result.contains("850003") && self.permError != nil) {
                     // 自动同步成功不该抹掉用户刚看到的提示（比如「已延到 09:00」），
                     // 只把自己之前那条失败提示收掉
                     if !silent || self.statusText.hasPrefix("自动同步") { self.statusText = "" }
@@ -1154,8 +1157,8 @@ final class Store: ObservableObject {
         (todosByDay[dayKey(selectedDay)] ?? []).sorted(by: todoPrecedes)
     }
 
-    var permError: PayloadError? { (payload?.errors ?? []).first { $0.code == "850003" } }
-    var authURL: String? { permError?.url }
+    var authErrors: [PayloadError] { (payload?.errors ?? []).filter { $0.code == "850003" } }
+    var permError: PayloadError? { authErrors.first }
     var hasAnyData: Bool {
         guard let p = payload else { return false }
         return !p.schedules.isEmpty || !p.todos.isEmpty
@@ -1255,7 +1258,7 @@ struct ContentView: View {
     private var mainStack: some View {
         VStack(spacing: 0) {
             header
-            if let e = store.permError { authBanner(e) }
+            if store.permError != nil { authBanner }
             calendarBlock
             // 统计条删掉了（2026-11-21 决定）：三个数分别是下面「待办 N」「本日 N」和右侧
             // 「已过期 N」标签的重复播报，白占一行高度。省出来的高度给列表多看一条。
@@ -1491,33 +1494,36 @@ struct ContentView: View {
 
     // MARK: 授权提示横幅
 
-    private func authBanner(_ e: PayloadError) -> some View {
+    private var authBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(Fnt.s(13))
                 .foregroundColor(.white)
             VStack(alignment: .leading, spacing: 1) {
-                Text(store.hasAnyData ? "部分数据未同步" : "未同步到企微数据")
+                Text("企微授权已过期")
                     .font(Fnt.s(11.5, .semibold))
                     .foregroundColor(.white)
-                Text("\(e.module)授权已过期，需重新授权")
+                Text("授权后点 ↻ 刷新")
                     .font(Fnt.s(9.5))
                     .foregroundColor(.white.opacity(0.88))
             }
             Spacer(minLength: 0)
-            if let u = e.url, let url = URL(string: u) {
-                Button {
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Text("去授权")
-                        .font(Fnt.s(10.5, .semibold))
-                        .foregroundColor(Theme.warn)
-                        .padding(.horizontal, S(9))
-                        .padding(.vertical, S(3.5))
-                        .background(Capsule().fill(Color.white))
+            ForEach(store.authErrors, id: \.module) { e in
+                if let u = e.url, let url = URL(string: u),
+                   url.scheme == "https", url.host == "work.weixin.qq.com" {
+                    Button {
+                        NSWorkspace.shared.open(url)
+                    } label: {
+                        Text("\(e.module)授权")
+                            .font(Fnt.s(10.5, .semibold))
+                            .foregroundColor(Theme.warn)
+                            .padding(.horizontal, S(9))
+                            .padding(.vertical, S(3.5))
+                            .background(Capsule().fill(Color.white))
+                    }
+                    .buttonStyle(.plain)
+                    .help("在企业微信侧授予机器人「\(e.module)」权限")
                 }
-                .buttonStyle(.plain)
-                .help("在企业微信侧授予机器人「\(e.module)」权限")
             }
         }
         .padding(.horizontal, S(10))
@@ -2315,7 +2321,7 @@ struct ContentView: View {
                      ? (t.editable ? "点一下重新打开（企微里换成一条新的未完成待办）"
                                    : "已完成 · 这条是企微客户端建的，撤销请到客户端操作")
                      : (t.editable ? "标记完成，同步到企业微信"
-                                   : "这条由你在企微创建，机器人无权修改")))
+                                   : "仅完成我参与的部分")))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(t.title)
@@ -2556,14 +2562,14 @@ struct ContentView: View {
 
     private var footerText: String {
         if !store.statusText.isEmpty { return store.statusText }
-        if let e = (store.payload?.errors ?? []).first(where: { $0.code == "850003" }) {
-            return "\(e.module)权限已过期 · 授权后点 ↻ 刷新"
+        if store.permError != nil {
+            return store.authErrors.map(\.module).joined(separator: "、") + "授权已过期 · 请重新授权"
         }
         if store.isDemo { return "示例数据 · 授权后点 ↻ 拉取真实日程" }
         guard let p = store.payload else { return "未加载数据" }
         let t = p.generatedAt.count >= 16 ? String(p.generatedAt.dropFirst(11).prefix(5)) : p.generatedAt
-        let flag = store.hasStale ? "（部分模块沿用旧数据）" : ""
-        return "已同步 \(t)\(flag)"
+        if store.hasStale { return "同步未完成 · 请点 ↻ 重试" }
+        return "已同步 \(t)"
     }
 }
 

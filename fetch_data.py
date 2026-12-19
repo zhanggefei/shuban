@@ -12,6 +12,8 @@
 """
 
 import fcntl
+import glob
+import platform
 import json
 import os
 import shutil
@@ -138,7 +140,7 @@ def _cli_dirs():
     for d in _CLI_EXTRA_DIRS:
         if os.path.isdir(d):
             yield d
-        sub = os.path.join(d, "versions")
+        sub = d if os.path.basename(d) == "versions" else os.path.join(d, "versions")
         if os.path.isdir(sub):
             for vd in _version_bins(sub):
                 yield vd
@@ -158,9 +160,16 @@ def resolve_cli():
         found = shutil.which("wecom-cli")
         if not found:
             # 用补全后的 PATH 再找一次（GUI 环境的 PATH 是残缺的）
-            probe = env["PATH"].split(os.pathsep)
-            found = next((os.path.join(d, "wecom-cli") for d in probe
-                          if os.path.isfile(os.path.join(d, "wecom-cli"))), None)
+            found = shutil.which("wecom-cli", path=env["PATH"])
+        if not found and sys.platform == "darwin":
+            arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
+            if arch:
+                root = os.path.expanduser("~/.workbuddy/plugins")
+                suffix = "bin/darwin-" + arch
+                dirs = glob.glob(os.path.join(root, "cache/workbuddy-wecom-unified/wecom-unified/*", suffix))
+                dirs.sort(key=os.path.getmtime, reverse=True)
+                dirs.append(os.path.join(root, "marketplaces/workbuddy-wecom-unified/plugin", suffix))
+                found = shutil.which("wecom-cli", path=os.pathsep.join(dirs))
 
     if found:
         _cli_cache["path"], _cli_cache["env"] = found, env
@@ -220,11 +229,32 @@ def run_cli(args, timeout=90):
         try:
             results = json.loads(results)
         except json.JSONDecodeError:
-            results = {}
+            raise WecomError("parse", "企业微信返回的 results_json 无法解析")
     if not isinstance(results, dict):
         # 少数接口把数据平铺在顶层
         results = {k: v for k, v in obj.items() if k not in ("errcode", "errmsg", "help_instruction", "help_message")}
-    return results or {}
+    for envelope in (obj, results):
+        err = envelope.get("error")
+        if isinstance(err, dict):
+            raise WecomError(err.get("code") or "cli_error", err.get("message") or "接口返回错误",
+                             envelope.get("help_message") or obj.get("help_message", ""))
+        if envelope.get("errcode"):
+            raise WecomError(envelope["errcode"], envelope.get("errmsg", "接口返回错误"),
+                             envelope.get("help_message") or obj.get("help_message", ""))
+    if proc.returncode:
+        raise WecomError("cli_exit", "wecom-cli 异常退出 (%s)" % proc.returncode)
+    return results
+
+
+def checked_list(result, key):
+    # CLI 的合法空页可能只有 *_count=0。缺字段或错误响应不能算一次空页。
+    count = result.get(key + "_count")
+    rows = result.get(key, [] if count == 0 else None)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise WecomError("parse", "企业微信未返回有效的 " + key)
+    if count is not None and count != len(rows):
+        raise WecomError("parse", key + " 数量不匹配")
+    return rows
 
 
 def clean_names(items, key="name"):
@@ -256,7 +286,7 @@ def _fetch_span(begin_dt, end_dt, sink, budget):
             "end_time": end_dt.strftime(TIME_FMT),
         }, ensure_ascii=False),
     ])
-    lst = results.get("schedule_list") or []
+    lst = checked_list(results, "schedule_list")
     span = (end_dt - begin_dt).total_seconds()
     # 服务端单次最多返回 100 条，满额且跨度够大就继续二分
     if len(lst) >= 100 and span > 86400 and budget[0] > 1:
@@ -332,12 +362,14 @@ def _todo_pages(status, max_pages):
         if cursor:
             body["cursor"] = cursor
         results = run_cli(["todo", "list", "--json", json.dumps(body, ensure_ascii=False)])
-        batch = results.get("items") or []
+        batch = checked_list(results, "items")
         items.extend(batch)
         page += 1
         cursor = results.get("next_cursor")
-        if not results.get("has_more") or not cursor:
+        if not results.get("has_more"):
             break
+        if not cursor or cursor == body.get("cursor"):
+            raise WecomError("parse", "待办分页游标缺失或重复")
     return items
 
 
@@ -607,7 +639,7 @@ def choose_untrusted(decided, current, prev_is_demo, prev_existed):
 
     示例数据不能留：失败时按原口径换成空，避免假日程冒充。
     """
-    if prev_is_demo or not prev_existed:
+    if prev_is_demo or (not prev_existed and not current):
         return list(decided or [])
     return _dicts(current)
 
@@ -709,17 +741,20 @@ def main():
         errors.append({"module": "待办", "code": str(e.errcode), "message": str(e),
                        "help": e.help_message, "url": e.auth_url, "stale": bool(todos)})
 
-    # 最后一道闸：一条都没取到、而且确实是出了错（不是连续两次确认的空），
-    # 就绝不覆盖旧文件。否则会「刷一次空 → 下次沿用空 → 永远空」雪崩。
-    trusted_empty = (sched_ok and not schedules) or (todo_ok and not todos)
-    if not schedules and not todos and errors and not trusted_empty:
-        print()
-        print("!! 本次一条数据都没取到，已保留上次的数据文件不覆盖")
-        for e in errors:
-            print("   %s: %s" % (e["module"], e["message"]))
-            if e.get("url"):
-                print("   授权地址: %s" % e["url"])
-        return 2
+    # 两个模块一起从有数据变成空，可能是 CLI 会话异常。保留快照，直到至少一个恢复。
+    if (not prev_is_demo and start_schedules and start_todos
+            and all(e["code"] == "EMPTY_RESULT" for e in errors)
+            and (not sched_ok or not schedules) and (not todo_ok or not todos)
+            and os.environ.get("WECAL_CONFIRM_EMPTY") != "1"):
+        errors.clear()
+        sched_streak = todo_streak = 1
+        sched_ok = todo_ok = False
+        schedules, todos = start_schedules, start_todos
+        errors.append({"module": "日程和待办", "code": "EMPTY_RESULT",
+                       "message": "日程和待办同时为空，已保留上次数据，请检查企微授权",
+                       "help": "", "url": "", "stale": True})
+
+    # 即使首次同步失败也保存错误和授权入口。已有内容在锁内从最新快照保留。
 
     def build(current):
         # 提交时再读一遍磁盘：拉取往往要几十秒，期间新建 / 改期 / 删除不能被旧列表盖掉。

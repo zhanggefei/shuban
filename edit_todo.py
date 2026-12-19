@@ -103,9 +103,12 @@ def says_already_finished(text):
     return ALREADY_FINISHED_MSG in (text or "")
 
 
-def _store_finished(todo_id, already=False):
+def _store_finished(todo_id, finished_all, already=False):
     """把本地这条标成已完成。快照写不上时说清楚，别假装界面已经对齐。"""
-    err = patch_local(todo_id, {"status": "finished", "user_status": "finished"})
+    changes = {"user_status": "finished"}
+    if finished_all:
+        changes["status"] = "finished"
+    err = patch_local(todo_id, changes)
     if not err:
         return 0
     if already:
@@ -122,14 +125,14 @@ def do_finish(todo_id, finished_all):
     except WecomError as e:
         # errmsg 本身，或带上错误码之后的整句，都认。help_message 不参与，免得说明文字误伤。
         if says_already_finished(getattr(e, "errmsg", "") or "") or says_already_finished(str(e)):
-            return _store_finished(todo_id, already=True)
+            return _store_finished(todo_id, finished_all, already=True)
         print("企业微信未接受：%s" % e)
         return 1
 
     reason = api_error(res)
     if reason:
         if says_already_finished(reason):
-            return _store_finished(todo_id, already=True)
+            return _store_finished(todo_id, finished_all, already=True)
         print("企业微信未接受：%s" % reason)
         return 1
 
@@ -138,13 +141,13 @@ def do_finish(todo_id, finished_all):
     if not r.get("success"):
         msg = r.get("errmsg") or "未知错误"
         if says_already_finished(msg):
-            return _store_finished(todo_id, already=True)
+            return _store_finished(todo_id, finished_all, already=True)
         print("企业微信未接受：%s" % msg)
         return 1
 
     # finished_all=True 表示整体完成；否则只完成自己那份，
     # 但对他本人的待办而言效果一样：这条待办在他列表里就是做完了
-    return _store_finished(todo_id, already=False)
+    return _store_finished(todo_id, finished_all, already=False)
 
 
 def do_deadline(todo_id, value):
